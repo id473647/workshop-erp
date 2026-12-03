@@ -1268,6 +1268,8 @@
     }
 
     let lineItemsLocalMemory = []; let globalCatalogCache = []; let mechanicsCache = []; let activeJobContext = null; let activeCustomerName = 'Walk-in';
+    /* B24 (2 Dec 2026): true only once the job card + customer details have FINISHED loading. Print/Pay buttons are clickable from the first paint, so a fast click could run against empty data. */
+    var jcPageReady = false;
     /* PHASE 9: Complaint JC state */
     let isComplaintJc = false;
     let activeComplaintRecord = null;
@@ -1993,6 +1995,7 @@ supabaseClient.from('jc_photos').select('id',{count:'exact',head:true}).eq('job_
             if (job.customer_mobile) promises.push(fetchCustomerContext(job));
             else document.getElementById('customerHeaderInfo').innerText = `👤 Client: Walk-in | --`;
             await Promise.all(promises);
+            jcPageReady = true; /* B24: job card + customer fully loaded */
             /*
              * PHASE 3: Referral coupon display on JC load.
              * OPEN JC   → run full validation (check DB for first visit, find referrer name).
@@ -2262,6 +2265,11 @@ supabaseClient.from('jc_photos').select('id',{count:'exact',head:true}).eq('job_
     /* ══════════════════ CHANGE 5: MECHANIC TICKET PRINT ══════════════════ */
 
     function printMechanicTicket() {
+        /* B24 (2 Dec 2026): real incident — ticket JC-2026120204 printed as "JC-322C6864", Customer "Walk-in",
+           vehicle/mobile blank, mechanic "Unassigned". Cause: this button is live from the first paint, but the
+           job card (number, customer, vehicle, mechanic) loads a moment later; printing in that gap used the
+           empty fallbacks. Now refuses to print until loading has finished. */
+        if (targetJobId && !jcPageReady) { alert('⏳ This job card is still loading. Please wait a few seconds and press PRINT again.\n\nIf this message keeps appearing, refresh the page.'); return; }
         try {
             const setTxt = (id, txt) => { const el = document.getElementById(id); if(el) el.innerText = txt; };
 
@@ -3393,6 +3401,8 @@ supabaseClient.from('jc_photos').select('id',{count:'exact',head:true}).eq('job_
     }
 
     async function commitInvoiceSettlement(modeTarget, statusTarget) {
+        /* B24: same early-click gap could save/close a job card before its data had loaded (totals read as 0). */
+        if (!jcPageReady) { alert('⏳ This job card is still loading. Nothing was saved. Please wait a few seconds and try again.'); return; }
         /* ── FIX A: Guard against double-closure ───────────────────────────────
            If staff clicked PAY NOW twice on same billing tab, activeJobContext
            will already have status=Closed from first run. Exit immediately. */
