@@ -6,6 +6,7 @@
     <title>New Job Card - My Care ERP</title>
     <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
 <script src="notifications.js"></script>
+<script src="walkin.js"></script>
 <link rel="stylesheet" href="dark-mode.css">
 <script src="dark-mode.js"></script>
     <style>
@@ -72,6 +73,7 @@
             <div class="field-group">
                 <label>Customer Mobile Number <span style="color:var(--danger);">*</span></label>
                 <input type="tel" id="jcMobile" placeholder="10 Digits" maxlength="10" autofocus oninput="this.value=(this.value||'').replace(/\s+/g, ''); processCustomerLookup(this.value)">
+                <button type="button" id="btnWalkin" onclick="toggleWalkinMode()" style="margin-top:6px;padding:8px 12px;border-radius:6px;border:1px solid #f59e0b;background:#fffbeb;color:#92400e;font-weight:700;font-size:.8rem;cursor:pointer;">🚶 WALK-IN (no mobile number)</button>
             </div>
             <div class="field-group">
                 <label>Customer Name <span id="newCustBadge" class="new-badge" style="display:none;">NEW CUSTOMER</span></label>
@@ -83,6 +85,23 @@
             </div>
         </div>
         
+        <!-- F17: WALK-IN PANEL (hidden until the WALK-IN button is pressed) -->
+        <div id="walkinPanel" style="display:none; margin-top:16px; background:#fffbeb; border:1px solid #fcd34d; border-radius:8px; padding:14px;">
+            <div style="font-weight:700;color:#92400e;font-size:.85rem;margin-bottom:10px;">🚶 WALK-IN CUSTOMER — a walk-in ID is made when the job card is saved. Customer gave a mobile? Press WALK-IN again to go back.</div>
+            <div class="inputs-grid" style="margin-bottom:8px;">
+                <div class="field-group">
+                    <label>Area / Address <span style="color:var(--danger);">*</span></label>
+                    <input type="text" id="jcAddress" placeholder="e.g. GANJ, Bus stand" oninput="this.value=(this.value||'').toUpperCase().replace(/^\s+/,'')">
+                </div>
+                <div class="field-group" style="grid-column:span 2;">
+                    <label>Search vehicle number or walk-in number</label>
+                    <input type="text" id="wiSearch" placeholder="e.g. 4848, MP48AB4848 or 2612001" autocomplete="off" oninput="wiSearchDebounced(this.value)">
+                </div>
+            </div>
+            <div id="wiResults" style="max-height:260px;overflow-y:auto;"></div>
+            <div id="wiSelected" style="display:none;margin-top:8px;padding:8px 10px;border-radius:6px;font-size:.82rem;font-weight:700;"></div>
+        </div>
+
         <div id="creditAlertBox" class="credit-alert" onclick="window.open('utility-router.html?crm=' + document.getElementById('jcMobile').value.trim(), '_blank')">
             💳 ACTIVE CREDIT BALANCE: ₹<span id="unifiedCreditBal">0.00</span> — Click to Open Ledger
         </div>
@@ -617,6 +636,145 @@
         alert(`✅ "${brand} — ${model} (${emit})" added as PENDING.\nAdmin will review and approve in product-master-console.`);
     }
 
+
+    /* ══ PHASE 17 / F17 — WALK-IN CUSTOMERS ═════════════════════════════════
+     * Walk-in = no mobile. Staff press WALK-IN, type name + area, and search the vehicle
+     * number. A matching vehicle is picked from a list (nothing links automatically).
+     * The walk-in ID (WIYYMMNNNN) is created only when the job card is saved.            */
+    let walkinMode = false;          // is walk-in mode on?
+    let wiExisting = null;           // existing walk-in customer picked from the list
+    let wiRepointVehicleId = null;   // old (0000000000) vehicle to move onto the new walk-in ID
+    let wiRows = [];                 // current search results
+    let _wiTimer = null;
+
+    function esc(t) { return String(t == null ? '' : t).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+
+    function toggleWalkinMode() {
+        walkinMode = !walkinMode;
+        const mob = document.getElementById('jcMobile');
+        const btn = document.getElementById('btnWalkin');
+        wiClear(true);
+        if (walkinMode) {
+            mob.value = ''; mob.disabled = true; mob.placeholder = 'WALK-IN — ID is made on save';
+            processCustomerLookup('');
+            document.getElementById('walkinPanel').style.display = 'block';
+            document.getElementById('openingBalGroup').style.display = 'none';
+            btn.style.background = '#f59e0b'; btn.style.color = '#fff';
+            btn.innerText = '🚶 WALK-IN ON — press again to use a mobile';
+            // new walk-in starts with "Add New Vehicle" ready
+            document.getElementById('jcVehicleSelect').innerHTML = '<option value="NEW" style="color:var(--info); font-weight:bold;">+ Add New Vehicle</option>';
+            toggleNewVehicleFields();
+            document.getElementById('jcAddress').focus();
+        } else {
+            mob.disabled = false; mob.value = ''; mob.placeholder = '10 Digits';
+            document.getElementById('walkinPanel').style.display = 'none';
+            document.getElementById('wiResults').innerHTML = '';
+            document.getElementById('wiSearch').value = '';
+            document.getElementById('jcAddress').value = '';
+            btn.style.background = '#fffbeb'; btn.style.color = '#92400e';
+            btn.innerText = '🚶 WALK-IN (no mobile number)';
+            processCustomerLookup('');
+            mob.focus();
+        }
+    }
+
+    function wiClear(silent) {
+        wiExisting = null; wiRepointVehicleId = null;
+        const sel = document.getElementById('wiSelected');
+        if (sel) { sel.style.display = 'none'; sel.innerHTML = ''; }
+        if (!silent && walkinMode) {
+            document.getElementById('jcName').value = '';
+            document.getElementById('jcAddress').value = '';
+            document.getElementById('jcMobile').value = '';
+            document.getElementById('jcVehicleSelect').innerHTML = '<option value="NEW" style="color:var(--info); font-weight:bold;">+ Add New Vehicle</option>';
+            toggleNewVehicleFields();
+            document.getElementById('custHistoryPanel').style.display = 'none';
+            document.getElementById('creditAlertBox').style.display = 'none';
+        }
+    }
+
+    function wiSearchDebounced(v) { clearTimeout(_wiTimer); _wiTimer = setTimeout(() => wiSearchRun(v), 300); }
+
+    async function wiSearchRun(q) {
+        const box = document.getElementById('wiResults');
+        q = (q || '').trim();
+        // typed plate is carried into the "new vehicle" box so staff do not type it twice
+        const plate = Walkin.normalizePlate(q);
+        if (plate.length >= 4 && !wiExisting && document.getElementById('jcVehicleSelect').value === 'NEW') {
+            document.getElementById('nvReg').value = plate;
+        }
+        if (plate.length < 3 && !Walkin.walkinIdFromShort(q)) { box.innerHTML = ''; wiRows = []; return; }
+        box.innerHTML = '<div style="padding:8px;color:#64748b;font-size:.82rem;">Searching…</div>';
+        let rows = [];
+        try { rows = await Walkin.search(supabaseClient, q); }
+        catch (e) { box.innerHTML = '<div style="padding:8px;color:#b91c1c;font-size:.82rem;">Search failed: ' + esc(e.message) + '</div>'; return; }
+        wiRows = rows;
+        if (!rows.length) { box.innerHTML = '<div style="padding:8px;color:#15803d;font-size:.82rem;font-weight:700;">No match — this will be a NEW walk-in. Fill name, area and the vehicle below.</div>'; return; }
+        const tag = {
+            walkin:     '<span style="background:#fef3c7;color:#92400e;padding:2px 6px;border-radius:4px;font-size:.68rem;font-weight:700;">WALK-IN</span>',
+            old:        '<span style="background:#e2e8f0;color:#475569;padding:2px 6px;border-radius:4px;font-size:.68rem;font-weight:700;">OLD RECORD</span>',
+            registered: '<span style="background:#dcfce7;color:#166534;padding:2px 6px;border-radius:4px;font-size:.68rem;font-weight:700;">REGISTERED</span>'
+        };
+        box.innerHTML = '<div style="font-size:.75rem;color:#64748b;margin-bottom:4px;">' + rows.length + ' match(es) — tap the right one, or ignore the list to create a new walk-in:</div>' +
+            rows.map((r, i) => {
+                const v = r.vehicle;
+                const vTxt = v ? (esc(v.reg_number) + ' — ' + esc((v.brand || '') + ' ' + (v.make_model || '')) + (v.color ? ' (' + esc(v.color) + ')' : '')) : '<i>no vehicle saved</i>';
+                const cm = r.customer.mobile_number || r.customer.customer_mobile;
+                const who = r.kind === 'old' ? 'Walk-in (old record)' : r.kind === 'registered' ? esc(r.customer.name || '') + ' (mobile ending ' + esc(String(cm).slice(-4)) + ')' : esc(Walkin.customerLabel(r.customer));
+                return '<div onclick="wiPick(' + i + ')" style="cursor:pointer;padding:8px 10px;border:1px solid #e2e8f0;border-radius:6px;margin-bottom:4px;background:#fff;font-size:.82rem;display:flex;justify-content:space-between;gap:8px;align-items:center;flex-wrap:wrap;">' +
+                       '<span><strong>' + vTxt + '</strong><br><span style="color:#475569;">' + who + '</span></span>' + tag[r.kind] + '</div>';
+            }).join('');
+    }
+
+    async function wiPick(i) {
+        const r = wiRows[i]; if (!r) return;
+        const cm = r.customer.mobile_number || r.customer.customer_mobile;
+        const sel = document.getElementById('wiSelected');
+        const vSelect = document.getElementById('jcVehicleSelect');
+
+        if (r.kind === 'registered') {
+            const ok = confirm('This vehicle (' + (r.vehicle ? r.vehicle.reg_number : '') + ') belongs to a REGISTERED customer:\n' +
+                (r.customer.name || '') + ' — mobile ending ' + String(cm).slice(-4) +
+                '\n\nOK = use that registered customer\nCancel = this is a different person (continue as walk-in)');
+            if (!ok) return;
+            // leave walk-in mode and load the registered customer exactly like typing the mobile
+            walkinMode = true; toggleWalkinMode();            // switches walk-in OFF
+            const mob = document.getElementById('jcMobile'); mob.value = cm;
+            await processCustomerLookup(cm);
+            if (r.vehicle) { vSelect.value = r.vehicle.id; toggleNewVehicleFields(); checkRepeatComplaint(); }
+            return;
+        }
+        if (r.kind === 'old') {
+            wiExisting = null; wiRepointVehicleId = r.vehicle ? r.vehicle.id : null;
+            document.getElementById('jcName').value = '';
+            vSelect.innerHTML = r.vehicle ? '<option value="' + r.vehicle.id + '">' + esc(r.vehicle.reg_number) + ' (' + esc((r.vehicle.brand || '') + ' ' + (r.vehicle.make_model || '')) + ')</option>' : '';
+            vSelect.innerHTML += '<option value="NEW" style="color:var(--info); font-weight:bold;">+ Add New Vehicle</option>';
+            toggleNewVehicleFields();
+            sel.style.display = 'block'; sel.style.background = '#f1f5f9'; sel.style.color = '#334155';
+            sel.innerHTML = 'Old walk-in record picked. Type the customer name and area — a NEW walk-in ID will be made and this bike moved to it. Old job cards keep the label “Walk-in (old record)”. <a href="#" onclick="wiClear();return false;" style="color:#b91c1c;">✖ clear</a>';
+            document.getElementById('wiResults').innerHTML = '';
+            return;
+        }
+        // existing walk-in customer
+        const { data: cust } = await supabaseClient.from('customers').select('mobile_number,name,address,vehicles(*)').eq('mobile_number', cm).maybeSingle();
+        if (!cust) return alert('That walk-in record could not be loaded. Search again.');
+        wiExisting = cust; wiRepointVehicleId = null;
+        document.getElementById('jcMobile').value = cust.mobile_number;
+        document.getElementById('jcName').value = cust.name || '';
+        document.getElementById('jcAddress').value = cust.address || '';
+        vSelect.innerHTML = '';
+        (cust.vehicles || []).forEach(v => { vSelect.innerHTML += '<option value="' + v.id + '">' + esc(v.reg_number) + ' (' + esc((v.brand || '') + ' ' + (v.make_model || '')) + ')</option>'; });
+        vSelect.innerHTML += '<option value="NEW" style="color:var(--info); font-weight:bold;">+ Add New Vehicle</option>';
+        if (r.vehicle) vSelect.value = r.vehicle.id;
+        document.getElementById('globalOdometerBlock').style.display = 'flex';
+        toggleNewVehicleFields();
+        sel.style.display = 'block'; sel.style.background = '#dcfce7'; sel.style.color = '#166534';
+        sel.innerHTML = '✅ Using existing walk-in: ' + esc(Walkin.customerLabel(cust)) + ' <a href="#" onclick="wiClear();return false;" style="color:#b91c1c;margin-left:8px;">✖ clear</a>';
+        document.getElementById('wiResults').innerHTML = '';
+        loadIdenticalTwinIntakeData(cust.mobile_number);
+        checkRepeatComplaint();
+    }
+
     async function processCustomerLookup(mobileStr) {
         const cleanMobile = mobileStr.trim();
         const vSelect  = document.getElementById('jcVehicleSelect');
@@ -763,7 +921,7 @@
     }
 
     async function commitNewJobCard() {
-        const mobile    = document.getElementById('jcMobile').value.trim();
+        let mobile      = document.getElementById('jcMobile').value.trim();
         const name      = document.getElementById('jcName').value.trim().toUpperCase();
         const problem   = document.getElementById('jcProblem').value.trim().toUpperCase();
         const estimate  = (document.getElementById('jcEstimate').value || '').trim();  /* PHASE 4b: TEXT not number */
@@ -771,7 +929,26 @@
         const ob        = parseFloat(document.getElementById('jcOpeningBal').value) || 0;
         const currentOdometer = document.getElementById('nvOdo').value || null;
 
-        if (mobile.length !== 10) return alert("Valid 10-digit mobile required.");
+        let walkinAddress = '';
+        if (walkinMode) {
+            walkinAddress = (document.getElementById('jcAddress').value || '').trim().toUpperCase();
+            if (!name)           return alert("Walk-in customer NAME is required.");
+            if (!walkinAddress)  return alert("Walk-in customer AREA / ADDRESS is required.");
+            const vSel = document.getElementById('jcVehicleSelect').value;
+            if (!vSel) return alert("Please select or add the vehicle before saving.");
+            if (vSel === 'NEW') {
+                if (!document.getElementById('nvReg').value.trim() || !document.getElementById('nvBrand').value.trim() || !document.getElementById('nvModel').value.trim())
+                    return alert("Registration No and Vehicle selection are required.");
+                // same plate already saved somewhere? make staff look before creating a duplicate
+                const _plate = document.getElementById('nvReg').value.trim().toUpperCase().replace(/\s+/g, '');
+                const { data: _dups } = await supabaseClient.from('vehicles').select('id,reg_number,customer_mobile').eq('reg_number', _plate).limit(3);
+                if (_dups && _dups.length) {
+                    if (!confirm('⚠️ The number ' + _plate + ' is ALREADY saved in the system (' + _dups.length + ' record(s)).\n\nUse the search list above to pick it instead.\n\nOK = still create it as a NEW vehicle\nCancel = go back and search')) return;
+                }
+            }
+        } else if (!/^\d{10}$/.test(mobile) || mobile === '0000000000') {
+            return alert("Valid 10-digit mobile required.");
+        }
         const hasTagsProblem = selectedJobTypes.length > 0 || problem.length > 0;
         if (!name || !hasTagsProblem) return alert("Customer Name and at least one Job Type Tag or Problem Description required.");
 
@@ -789,9 +966,28 @@
         const btn = document.getElementById('btnCreateJc');
         btn.innerText = "PROCESSING..."; btn.disabled = true;
 
-        await supabaseClient.from('customers').upsert({ mobile_number: mobile, name: name, category: 'Regular' }, { onConflict: 'mobile_number' });
+        if (walkinMode) {
+            try {
+                if (wiExisting) {
+                    mobile = wiExisting.mobile_number;
+                    // keep name / area up to date if staff corrected them
+                    await supabaseClient.from('customers').update({ name: name, address: walkinAddress }).eq('mobile_number', mobile);
+                } else {
+                    mobile = await Walkin.createWalkin(supabaseClient, name, walkinAddress);   // makes WIYYMMNNNN
+                    if (wiRepointVehicleId) {
+                        const { error: mvErr } = await supabaseClient.from('vehicles').update({ customer_mobile: mobile }).eq('id', wiRepointVehicleId);
+                        if (mvErr) throw new Error(mvErr.message);
+                    }
+                }
+            } catch (e) {
+                alert('Could not save the walk-in customer: ' + e.message + '\n\nNothing was saved. If this says the function does not exist, the F17 database script has not been run yet.');
+                btn.innerText = "CREATE JOB CARD & PROCEED TO BILLING"; btn.disabled = false; return;
+            }
+        } else {
+            await supabaseClient.from('customers').upsert({ mobile_number: mobile, name: name, category: 'Regular' }, { onConflict: 'mobile_number' });
+        }
 
-        if (isNewCust && ob > 0) {
+        if (!walkinMode && isNewCust && ob > 0) {
             await supabaseClient.from('credit_payments').insert({
                 customer_mobile: mobile, amount_paid: -Math.abs(ob),
                 payment_mode: 'Opening Balance', recorded_by: activeRole
