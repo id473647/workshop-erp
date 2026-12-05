@@ -6,6 +6,7 @@
 <title>Command Center — My Care ERP</title>
 <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
 <script src="notifications.js"></script>
+<script src="walkin.js"></script>
 <link rel="stylesheet" href="dark-mode.css">
 <script src="dark-mode.js"></script>
 <style>
@@ -690,7 +691,8 @@ async function queryMasterJobRegisters() {
 
         const filtered = (records||[]).filter(row => {
             if (!queryVal) return true;
-            return (row.customer_mobile && row.customer_mobile.includes(queryVal))
+            return (row.customer_mobile && row.customer_mobile.toLowerCase().includes(queryVal))
+                || (Walkin.walkinIdFromShort(queryVal) && row.customer_mobile === Walkin.walkinIdFromShort(queryVal))   /* F17: 7/8-digit walk-in number */
                 || (row.vehicles?.reg_number && row.vehicles.reg_number.toLowerCase().includes(queryVal))
                 || (row.id && row.id.toLowerCase().includes(queryVal))
                 // Phase 17 / F4: also match the real jc_number (e.g. "JC-2026091701" or just
@@ -709,9 +711,9 @@ async function queryMasterJobRegisters() {
             try {
                 const { data: custs } = await supabaseClient
                     .from('customers')
-                    .select('mobile_number,outstanding_credit,free_service_eligible')
+                    .select('mobile_number,name,address,outstanding_credit,free_service_eligible')
                     .in('mobile_number', mobiles);
-                (custs||[]).forEach(c => { custMap[c.mobile_number] = { credit: parseFloat(c.outstanding_credit)||0, freeService: c.free_service_eligible===true }; });
+                (custs||[]).forEach(c => { custMap[c.mobile_number] = { credit: parseFloat(c.outstanding_credit)||0, freeService: c.free_service_eligible===true, label: Walkin.customerLabel(c), isWalkin: Walkin.isWalkinId(c.mobile_number)||Walkin.isOldWalkin(c.mobile_number) }; });
             } catch(e) { /* badges non-critical */ }
         }
 
@@ -819,7 +821,7 @@ async function queryMasterJobRegisters() {
                 </td>
                 <td>
                     <strong>${job.vehicles?.reg_number||'UNMAPPED'}</strong>${creditBadge}${fsBadge}
-                    <br><span style="font-size:0.75rem;color:#64748b;">${job.customer_mobile||''}</span>
+                    <br><span style="font-size:0.75rem;color:#64748b;">${cust.isWalkin ? cust.label : (job.customer_mobile||'')}</span>
                 </td>
                 <td>${valHtml}</td>
                 <td>${statusHtml}</td>
