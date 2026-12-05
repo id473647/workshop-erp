@@ -8,6 +8,7 @@
     <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
     <!-- html2canvas loaded lazily on first JPG export -->
     <script src="notifications.js"></script>
+    <script src="walkin.js"></script>
     <style>
         :root { --primary: #2c3e50; --success: #27ae60; --moped: #3498db; --service: #f39c12; --light: #f8fafc; --border: #e2e8f0; --text: #1e293b; --danger: #e74c3c; --utility: #64748b; --gold: #f59e0b; --purple: #8e44ad; }
         * { box-sizing: border-box; }
@@ -132,6 +133,17 @@
             <button class="btn-action" style="background:var(--success);" onclick="searchCRM()">SEARCH</button>
         </div>
         <div id="crmResults" style="margin-top:20px;"></div>
+
+        <!-- F17: CONVERT WALK-IN -> real mobile (any login) -->
+        <div id="convertWalkinBox" style="margin-top:24px; border:1px solid #fcd34d; background:#fffbeb; border-radius:8px; padding:16px;">
+            <div style="font-weight:800;color:#92400e;margin-bottom:6px;">🚶➡️📱 Convert walk-in to a real mobile number</div>
+            <div style="font-size:.78rem;color:#92400e;margin-bottom:12px;">Moves ALL records of the walk-in (vehicles, job cards, POS sales, loyalty points, AMC) to the mobile number. If that mobile already exists, the records are merged into that customer. Every conversion is logged.</div>
+            <div class="inputs-grid">
+                <div class="field-group"><label>Walk-in number (e.g. 2612001) or vehicle number</label><input type="text" id="cwSearch" placeholder="2612001 or MP48AB4848"></div>
+                <button class="btn-action" style="background:#f59e0b;" onclick="cwFind()">FIND WALK-IN</button>
+            </div>
+            <div id="cwResult" style="margin-top:12px;"></div>
+        </div>
     </div>
 </div>
 
@@ -334,6 +346,46 @@
         (jc||[]).forEach(j => wsTotal += parseFloat(j.total_invoice_value)||0);
         (pos||[]).forEach(p => posTotal += parseFloat(p.total_amount)||0);
         document.getElementById('dailyCollectionBar').innerHTML = `Today's Collection: ₹${wsTotal.toLocaleString('en-IN')} (Workshop) | ₹${posTotal.toLocaleString('en-IN')} (POS)`;
+    }
+
+
+    /* ── PHASE 17 / F17: CONVERT WALK-IN ─────────────────────────────────── */
+    let _cwRows = [];
+    async function cwFind() {
+        const q = document.getElementById('cwSearch').value.trim();
+        const box = document.getElementById('cwResult');
+        if (!q) return box.innerHTML = '<span style="color:#b91c1c;">Type a walk-in number or vehicle number.</span>';
+        box.innerHTML = 'Searching…';
+        let rows = [];
+        try { rows = await Walkin.search(supabaseClient, q); } catch (e) { return box.innerHTML = '<span style="color:#b91c1c;">Search failed: ' + cwEsc(e.message) + '</span>'; }
+        _cwRows = rows.filter(r => r.kind === 'walkin');
+        if (!_cwRows.length) return box.innerHTML = '<span style="color:#64748b;">No walk-in customer found for that search.</span>';
+        box.innerHTML = _cwRows.map((r, i) => {
+            const v = r.vehicle;
+            return '<div style="background:#fff;border:1px solid #e2e8f0;border-radius:6px;padding:10px;margin-bottom:8px;">' +
+                '<strong>' + cwEsc(Walkin.customerLabel(r.customer)) + '</strong>' + (v ? '<br><span style="font-size:.82rem;color:#475569;">' + cwEsc(v.reg_number) + ' — ' + cwEsc((v.brand||'') + ' ' + (v.make_model||'')) + '</span>' : '') +
+                '<div style="display:flex;gap:8px;margin-top:8px;flex-wrap:wrap;"><input type="tel" id="cwMob_' + i + '" maxlength="10" placeholder="10-digit mobile" style="max-width:200px;">' +
+                '<button class="btn-action" style="background:var(--success);" onclick="cwConvert(' + i + ')">CONVERT</button></div></div>';
+        }).join('');
+    }
+    function cwEsc(t) { return String(t == null ? '' : t).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+    async function cwConvert(i) {
+        const r = _cwRows[i]; if (!r) return;
+        const m = (document.getElementById('cwMob_' + i).value || '').trim();
+        if (!/^\d{10}$/.test(m) || m === '0000000000') return alert('Please enter a valid 10-digit mobile number.');
+        const wi = r.customer.mobile_number;
+        const { data: ex } = await supabaseClient.from('customers').select('name').eq('mobile_number', m).maybeSingle();
+        const msg = ex
+            ? 'Mobile ' + m + ' already belongs to ' + ex.name + '.\n\nAll records of ' + Walkin.customerLabel(r.customer) + ' will be MERGED into ' + ex.name + '.\nThis cannot be split again.\n\nContinue?'
+            : 'Move ALL records of ' + Walkin.customerLabel(r.customer) + ' to mobile ' + m + '?\nThis cannot be split again.\n\nContinue?';
+        if (!confirm(msg)) return;
+        try {
+            const res = await Walkin.convertWalkin(supabaseClient, wi, m, activeSessionRole);
+            const mv = res.rows_moved || {};
+            alert('✅ Converted.\nVehicles moved: ' + (mv.vehicles||0) + '\nJob cards moved: ' + (mv.job_cards||0) + '\nPOS sales moved: ' + (mv.counter_sales||0));
+            document.getElementById('cwResult').innerHTML = '<span style="color:#15803d;font-weight:700;">Done — customer is now ' + cwEsc(m) + '.</span>';
+            document.getElementById('crmSearch').value = m; searchCRM();
+        } catch (e) { alert('Could not convert: ' + e.message + '\n\nNothing was changed.'); }
     }
 
     // ── CRM (fully preserved from original, unchanged) ──────────────────────
