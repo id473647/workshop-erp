@@ -5,6 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>AMC Manager - My Care ERP</title>
     <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+    <script src="walkin.js"></script>
     <style>
         :root { 
             --primary: #2c3e50; --success: #27ae60; --moped: #3498db; 
@@ -119,7 +120,7 @@
             <div class="inputs-grid">
                 <div class="field-group">
                     <label>Customer Mobile</label>
-                    <input type="text" id="preMobile" placeholder="10-digit mobile" maxlength="10" onkeyup="if(this.value.length === 10) loadPrepaidVehicles()">
+                    <input type="text" id="preMobile" placeholder="10-digit mobile" maxlength="10" onkeyup="if(wiNorm(this.value).length === 10) loadPrepaidVehicles()">
                 </div>
                 <div class="field-group">
                     <label>Target Vehicle Reg</label>
@@ -156,7 +157,7 @@
             <div class="inputs-grid" style="border-color:#bae6fd; background:#f0f9ff;">
                 <div class="field-group">
                     <label>Customer Mobile</label>
-                    <input type="text" id="engMobile" placeholder="10-digit mobile" maxlength="10" onkeyup="if(this.value.length === 10) loadEngineVehicles()">
+                    <input type="text" id="engMobile" placeholder="10-digit mobile" maxlength="10" onkeyup="if(wiNorm(this.value).length === 10) loadEngineVehicles()">
                 </div>
                 <div class="field-group">
                     <label>Target Vehicle</label>
@@ -199,6 +200,8 @@
     const SB_URL = "https://jycoirrphpvxkrwrjcwf.supabase.co";
     const SB_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Imp5Y29pcnJwaHB2eGtyd3JqY3dmIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NzgzNTQxMTMsImV4cCI6MjA5MzkzMDExM30.mw7rEiJAX9mFRpLMCFifMNVgjXw6JJHA4RlQhR9gL3k";
     const supabaseClient = supabase.createClient(SB_URL, SB_KEY);
+    /* F17: a walk-in can be typed as the 7/8-digit number printed on the bill (e.g. 2612001) */
+    function wiNorm(v) { v = String(v || '').trim(); return (!/^\d{10}$/.test(v) && window.Walkin && Walkin.walkinIdFromShort(v)) ? Walkin.walkinIdFromShort(v) : v; }
     
     const activeSessionRole = localStorage.getItem('ERP_ACTIVE_ROLE') || 'guest';
     document.getElementById('roleDisplay').innerText = activeSessionRole.toUpperCase();
@@ -225,7 +228,7 @@
 
     /* === TAB 1: PANCH PAR EK FREE === */
     async function checkPanchEligibility() {
-        const mobile = document.getElementById('panchMobile').value.trim();
+        const mobile = wiNorm(document.getElementById('panchMobile').value.trim());
         const warnLabel = document.getElementById('panchWarn');
         const btn = document.getElementById('btnPanchReg');
         
@@ -255,7 +258,7 @@
     }
 
     async function registerPanch() {
-        const mobile = document.getElementById('panchMobile').value.trim();
+        const mobile = wiNorm(document.getElementById('panchMobile').value.trim());
         if (mobile.length !== 10) return alert("Valid 10 digit mobile required.");
         
         const expDate = new Date();
@@ -323,7 +326,7 @@
 
     /* === TAB 2: PREPAID AMC === */
     async function loadPrepaidVehicles() {
-        const mobile = document.getElementById('preMobile').value.trim();
+        const mobile = wiNorm(document.getElementById('preMobile').value.trim());
         const sel = document.getElementById('preVeh');
         sel.innerHTML = '<option value="">-- Select Vehicle --</option>';
         if (mobile.length !== 10) return;
@@ -337,7 +340,7 @@
     }
 
     async function issuePrepaid() {
-        const mobile = document.getElementById('preMobile').value.trim();
+        const mobile = wiNorm(document.getElementById('preMobile').value.trim());
         const veh = document.getElementById('preVeh').value;
         const amt = parseFloat(document.getElementById('preAmt').value) || 0;
         
@@ -401,7 +404,7 @@
     /* === TAB 3: ENGINE WARRANTY TRACKER & REGISTRATION === */
     
     async function loadEngineVehicles() {
-        const mobile = document.getElementById('engMobile').value.trim();
+        const mobile = wiNorm(document.getElementById('engMobile').value.trim());
         const sel = document.getElementById('engVeh');
         sel.innerHTML = '<option value="">-- Select Vehicle --</option>';
         if (mobile.length !== 10) return;
@@ -415,7 +418,7 @@
     }
 
     async function verifyAndRegisterEngineWarranty() {
-        const mobile = document.getElementById('engMobile').value.trim();
+        const mobile = wiNorm(document.getElementById('engMobile').value.trim());
         const vehSel = document.getElementById('engVeh');
         const vehId = vehSel.value;
         const vehReg = vehSel.options[vehSel.selectedIndex]?.getAttribute('data-reg');
