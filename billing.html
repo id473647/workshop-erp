@@ -7,6 +7,7 @@
     <title>Floor Billing Console - My Care ERP</title>
     <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
     <script src="notifications.js"></script>
+    <script src="walkin.js"></script>
     <link rel="stylesheet" href="dark-mode.css">
     <script src="dark-mode.js"></script>
     <!-- html2canvas loaded lazily on first JPG export — not on page load -->
@@ -1542,7 +1543,7 @@
         document.getElementById('crTime').innerText   = now.toLocaleTimeString('en-IN', { hour:'2-digit', minute:'2-digit' });
         document.getElementById('crJcRef').innerText  = jcRef;
         document.getElementById('crCust').innerText   = activeCustomerName || 'Walk-in';
-        document.getElementById('crMobile').innerText = activeJobContext?.customer_mobile || '--';
+        document.getElementById('crMobile').innerText = Walkin.mobileDisplay(activeJobContext?.customer_mobile);
         document.getElementById('crVehicle').innerText= vehInfo;
         document.getElementById('crType').innerText   = `REFUND — ${colType.toUpperCase()}`;
         document.getElementById('crAmount').innerText = `(${refundAmt}) REFUNDED`;
@@ -2136,7 +2137,7 @@ supabaseClient.from('jc_photos').select('id',{count:'exact',head:true}).eq('job_
         document.getElementById('crTime').innerText   = now.toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' });
         document.getElementById('crJcRef').innerText  = jcRef;
         document.getElementById('crCust').innerText   = activeCustomerName || 'Walk-in';
-        document.getElementById('crMobile').innerText = activeJobContext?.customer_mobile || '--';
+        document.getElementById('crMobile').innerText = Walkin.mobileDisplay(activeJobContext?.customer_mobile);
         document.getElementById('crVehicle').innerText= vehInfo;
         document.getElementById('crType').innerText   = colType.toUpperCase();
         document.getElementById('crAmount').innerText = amount;
@@ -2162,7 +2163,7 @@ supabaseClient.from('jc_photos').select('id',{count:'exact',head:true}).eq('job_
         document.getElementById('crTime').innerText   = ts.toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' });
         document.getElementById('crJcRef').innerText  = jcRef;
         document.getElementById('crCust').innerText   = activeCustomerName || 'Walk-in';
-        document.getElementById('crMobile').innerText = activeJobContext?.customer_mobile || '--';
+        document.getElementById('crMobile').innerText = Walkin.mobileDisplay(activeJobContext?.customer_mobile);
         document.getElementById('crVehicle').innerText= vehInfo;
         document.getElementById('crType').innerText   = colType.toUpperCase();
         document.getElementById('crAmount').innerText = amount;
@@ -2282,7 +2283,7 @@ supabaseClient.from('jc_photos').select('id',{count:'exact',head:true}).eq('job_
             setTxt('tkFrontPrinted', new Date().toLocaleString('en-IN', { day:'2-digit', month:'short', year:'2-digit', hour:'2-digit', minute:'2-digit' }));
 
             setTxt('tkFrontCustName',   activeCustomerName || 'Walk-in');
-            setTxt('tkFrontCustMobile', activeJobContext?.customer_mobile || '--');
+            setTxt('tkFrontCustMobile', Walkin.mobileDisplay(activeJobContext?.customer_mobile));
             const veh = activeJobContext?.vehicles || {};
             setTxt('tkFrontVehModel', veh.make_model || '--');
             setTxt('tkFrontVehColor', veh.color || '--');
@@ -2506,7 +2507,7 @@ supabaseClient.from('jc_photos').select('id',{count:'exact',head:true}).eq('job_
         const setT = (id, val) => { const el=document.getElementById(id); if(el) el.innerText=val; };
         const setH = (id, val) => { const el=document.getElementById(id); if(el) el.innerHTML=val; };
         setT('ip-jcno', jcShort);      setT('ip-date', dateStr);
-        setT('ip-name', activeCustomerName);     setT('ip-mob', activeJobContext.customer_mobile || '--');
+        setT('ip-name', activeCustomerName);     setT('ip-mob', Walkin.mobileDisplay(activeJobContext.customer_mobile));
         setT('ip-vreg', activeJobContext.vehicles?.reg_number || '--');
         setT('ip-model', activeJobContext.vehicles?.make_model || '--');
         setT('ip-complaint', complaint);          setH('ip-estimate', estimateLines);
@@ -2516,13 +2517,13 @@ supabaseClient.from('jc_photos').select('id',{count:'exact',head:true}).eq('job_
         setT('tk-jcno', jcShort);        setT('tk-date', dateStr);
         setT('tk-vreg', activeJobContext.vehicles?.reg_number || '--');
         setT('tk-model', activeJobContext.vehicles?.make_model || '--');
-        setT('tk-mob', activeJobContext.customer_mobile || '--');
+        setT('tk-mob', Walkin.mobileDisplay(activeJobContext.customer_mobile));
         setH('tk-estimate', estimateLines);        setT('tk-expected', expectedStr);
         /* Page 2 — Mechanic */
         setT('mp-jcno', jcShort);        setT('mp-date', dateStr);
         setT('mp-vreg', activeJobContext.vehicles?.reg_number || '--');
         setT('mp-model', activeJobContext.vehicles?.make_model || '--');
-        setT('mp-mob', activeJobContext.customer_mobile || '--');
+        setT('mp-mob', Walkin.mobileDisplay(activeJobContext.customer_mobile));
         setT('mp-complaint', complaint);           setT('mp-observation', observation);
         setT('mp-mech', mechName);                 setT('mp-checkedby', checkedBy);
         setH('mp-estimate', estimateLines);
@@ -2852,6 +2853,7 @@ supabaseClient.from('jc_photos').select('id',{count:'exact',head:true}).eq('job_
         if (!note) return alert('Amendment reason is mandatory. It will be saved to the audit log.');
 
         const mode    = document.getElementById('amendPayMode')?.value || 'Cash';
+        if (mode === 'Credit' && isWalkinCustomer()) return alert('Credit billing is not allowed for walk-in customers.');
         const netVal  = parseFloat(document.getElementById('netValuationDisplay').innerText) || 0;
         const pUsed   = parseFloat(document.getElementById('vPointsUsed')?.value) || 0;
 
@@ -3043,7 +3045,7 @@ supabaseClient.from('jc_photos').select('id',{count:'exact',head:true}).eq('job_
             const subs = subsRes?.data || [];
         if (custData) {
             activeCustomerProfile = custData;
-            activeCustomerName = custData.name;
+            activeCustomerName = Walkin.customerLabel(custData);   /* F17: walk-ins show NAME - AREA (2612001) */
             activeGlobalDiscountPercent = parseFloat(custData.global_discount_coupon) || 0;
             customerWalletBalance = parseFloat(custData.loyalty_points) || 0;
             const cat = (custData.category || 'Regular').toLowerCase();
@@ -3059,7 +3061,8 @@ supabaseClient.from('jc_photos').select('id',{count:'exact',head:true}).eq('job_
                 document.getElementById('vPointsUsed').disabled = false;
                 document.getElementById('vPointsUsed').placeholder = 'Enter Points to Redeem';
             }
-            document.getElementById('customerHeaderInfo').innerText = `👤 Client: ${custData.name} | ${custData.mobile_number}`;
+            document.getElementById('customerHeaderInfo').innerText = `👤 Client: ${Walkin.customerLabel(custData)} | ${Walkin.mobileDisplay(custData.mobile_number)}`;
+            setupWalkinControls(job, custData);   /* F17: add-mobile button, no credit for walk-ins */
             /* PHASE 3: Free service eligible banner */
             const fsb = document.getElementById('freeServiceBanner');
             if (fsb) fsb.style.display = (custData.free_service_eligible && !custData.free_service_used) ? 'block' : 'none';
@@ -3400,7 +3403,47 @@ supabaseClient.from('jc_photos').select('id',{count:'exact',head:true}).eq('job_
         await commitInvoiceSettlement(modeTarget, statusTarget);
     }
 
+    /* F17: walk-in customers (WI id or old 0000000000 records) can never be billed on credit */
+    function isWalkinCustomer() { const m = activeJobContext?.customer_mobile; return Walkin.isWalkinId(m) || Walkin.isOldWalkin(m); }
+    function setupWalkinControls(job, custData) {
+        const m = job.customer_mobile;
+        const isWI = Walkin.isWalkinId(m), isOld = Walkin.isOldWalkin(m);
+        const creditBtn = document.querySelector('.btn-credit');
+        if (creditBtn && (isWI || isOld)) creditBtn.style.display = 'none';
+        const amendCredit = document.querySelector('#amendPayMode option[value="Credit"]');
+        if (amendCredit && (isWI || isOld)) amendCredit.remove();
+        const hdr = document.getElementById('customerHeaderInfo');
+        const open = job.status !== 'Closed' && job.status !== 'Cancelled';
+        if (isWI && open && hdr && !document.getElementById('btnAddMobile')) {
+            const b = document.createElement('button');
+            b.id = 'btnAddMobile'; b.type = 'button'; b.innerText = '📱 ADD MOBILE NUMBER';
+            b.style.cssText = 'margin:2px auto 6px;padding:4px 10px;border-radius:5px;border:1px solid #f59e0b;background:#fffbeb;color:#92400e;font-weight:700;font-size:.72rem;cursor:pointer;';
+            b.onclick = addMobileToWalkin;
+            hdr.insertAdjacentElement('afterend', b);
+        }
+    }
+    async function addMobileToWalkin() {
+        const wi = activeJobContext?.customer_mobile;
+        if (!Walkin.isWalkinId(wi)) return;
+        if (activeJobContext.status === 'Closed' || activeJobContext.status === 'Cancelled')
+            return alert('This job card is closed. Use Utility → CRM → Convert walk-in to add a mobile number.');
+        const m = (prompt('Enter the customer\'s 10-digit mobile number:') || '').trim();
+        if (!m) return;
+        if (!/^\d{10}$/.test(m) || m === '0000000000') return alert('Please enter a valid 10-digit mobile number.');
+        const { data: ex } = await supabaseClient.from('customers').select('name,address').eq('mobile_number', m).maybeSingle();
+        const msg = ex
+            ? 'This mobile already belongs to ' + ex.name + '.\n\nAll records of ' + activeCustomerName + ' (job cards, vehicles, loyalty points, AMC) will be MERGED into ' + ex.name + '.\n\nContinue?'
+            : 'Save ' + m + ' as the mobile number for ' + activeCustomerName + '?\n\nAll their records (job cards, vehicles, loyalty points, AMC) move to this number.';
+        if (!confirm(msg)) return;
+        try {
+            await Walkin.convertWalkin(supabaseClient, wi, m, sessionRole);
+            alert('✅ Done. This customer now uses ' + m + '. The page will reload.');
+            location.reload();
+        } catch (e) { alert('Could not add the mobile number: ' + e.message + '\n\nNothing was changed.'); }
+    }
+
     async function commitInvoiceSettlement(modeTarget, statusTarget) {
+        if (modeTarget === 'Credit' && isWalkinCustomer()) { alert('Credit billing is not allowed for walk-in customers. Add a mobile number first.'); return; }
         /* B24: same early-click gap could save/close a job card before its data had loaded (totals read as 0). */
         if (!jcPageReady) { alert('⏳ This job card is still loading. Nothing was saved. Please wait a few seconds and try again.'); return; }
         /* ── FIX A: Guard against double-closure ───────────────────────────────
