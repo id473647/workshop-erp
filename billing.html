@@ -706,6 +706,44 @@
             </button>
         </div>
     </div>
+
+    <!-- F18 Stage A: CORRECTION-ONLY reopen (technician fix, no money change) -->
+    <div id="correctionBlock" style="display:none; margin-bottom:20px;">
+        <div style="background:#eff6ff; border:2px solid #3b82f6; padding:16px; border-radius:8px;">
+            <p style="margin:0 0 6px 0; font-weight:bold; color:#1d4ed8; font-size:1rem;">✏️ CORRECTION-ONLY MODE (no money change)</p>
+            <p style="font-size:.78rem; color:#1e3a8a; margin:0 0 10px 0;">
+                Only the technician can be changed here. The invoice, items and payment are NOT touched.
+                The commission moves to the right person automatically and every ledger entry carries a remark.
+            </p>
+            <p style="font-size:.8rem; margin:0 0 12px 0;"><strong>Reason:</strong> <span id="corrReasonShow"></span></p>
+            <div style="display:flex; gap:10px;">
+                <button class="btn-action" id="btnSaveCorrection" style="background:#1d4ed8; flex:1;" onclick="saveCorrectionOnly()">💾 SAVE CORRECTION</button>
+                <button class="btn-action" style="background:#64748b; flex:0 0 auto;" onclick="location.reload()">CANCEL</button>
+            </div>
+        </div>
+    </div>
+</div>
+
+<!-- F18 Stage A: reopen type + reason prompt -->
+<div id="reopenKindModal" style="display:none; position:fixed; top:0; left:0; right:0; bottom:0; background:rgba(15,23,42,.6); z-index:9999; align-items:center; justify-content:center;">
+    <div style="background:white; width:92%; max-width:480px; max-height:92vh; overflow:auto; border-radius:10px; padding:18px; box-sizing:border-box;">
+        <h3 style="margin:0 0 6px 0; color:#b91c1c;">Reopen this Job Card</h3>
+        <p id="reopenModalInfo" style="font-size:.8rem; color:#475569; margin:0 0 12px 0;"></p>
+        <label style="display:block; border:1px solid #cbd5e1; border-radius:6px; padding:10px; margin-bottom:8px; cursor:pointer; font-size:.85rem;">
+            <input type="radio" name="reopenKind" value="correction" checked>
+            <strong>Correction only</strong> — no money change (wrong or missing technician). Invoice and payment stay exactly as they are.
+        </label>
+        <label style="display:block; border:1px solid #cbd5e1; border-radius:6px; padding:10px; margin-bottom:12px; cursor:pointer; font-size:.85rem;">
+            <input type="radio" name="reopenKind" value="money">
+            <strong>Money-changing edit</strong> — parts, labour or payment will change.
+        </label>
+        <span style="font-size:.7rem; font-weight:700; color:#b91c1c; text-transform:uppercase; display:block; margin-bottom:4px;">Reason (mandatory — goes to the audit log)</span>
+        <input type="text" id="reopenReason" placeholder="e.g. Wrong mechanic selected" style="width:100%; padding:10px; border:2px solid #fca5a5; border-radius:6px; box-sizing:border-box; font-size:.88rem; margin-bottom:12px;">
+        <div style="display:flex; gap:10px;">
+            <button class="btn-action" style="background:#b91c1c; flex:1;" onclick="confirmReopenKind()">CONTINUE</button>
+            <button class="btn-action" style="background:#64748b; flex:0 0 auto;" onclick="document.getElementById('reopenKindModal').style.display='none'">CANCEL</button>
+        </div>
+    </div>
 </div>
 
 <!-- ══════════════════ EXISTING MODALS (unchanged) ══════════════════ -->
@@ -2394,7 +2432,7 @@ supabaseClient.from('jc_photos').select('id',{count:'exact',head:true}).eq('job_
                 supabaseClient.from('customer_refunds').select('*')
                     .eq('job_card_id', targetJobId).order('created_at', {ascending: false})
             ]);
-            amendments = ar?.data || [];
+            amendments = (ar?.data || []).filter(a => String(a.amendment_note || '').indexOf('CORRECTION-ONLY') !== 0);   /* F18: technician-only fixes are not invoice changes */
             refunds    = rr?.data || [];
         } catch(e) {
             console.warn('Amendment/refund fetch skipped:', e.message);
@@ -2692,11 +2730,148 @@ supabaseClient.from('jc_photos').select('id',{count:'exact',head:true}).eq('job_
         return { allowed: true };
     }
 
+    /* F18 Stage A: today / a date in India time, as YYYY-MM-DD */
+    function istDay(d) { return new Date(d).toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' }); }
+
+    /* F18 Stage A: entry point of the REOPEN button.
+       Rules (7 Dec 2026): same-day reopen = Service or Admin; back-dated reopen = Admin only;
+       nothing older than 31 days can be reopened by anyone. A Closed job card then asks which
+       KIND of reopen this is. (A Cancelled card keeps the old behaviour — no question asked.) */
     async function unlockForEdit() {
+        if (activeJobContext?.status === 'Closed' && activeJobContext?.closed_at) {
+            const closedDay = istDay(activeJobContext.closed_at), today = istDay(new Date());
+            const ageDays = Math.round((new Date(today) - new Date(closedDay)) / 86400000);
+            if (ageDays > 31) { alert('🔒 This job card was closed ' + ageDays + ' days ago (' + closedDay + '). Job cards older than 31 days cannot be reopened.'); return; }
+            if (sessionRole !== 'admin' && closedDay !== today) { alert('🔒 This job card was closed on ' + closedDay + '. A back-dated reopen can be done by Admin only.'); return; }
+        }
         if (sessionRole !== 'admin') {
             const gate = await checkEodGateForReopen();
             if (!gate.allowed) { alert('🔒 ' + gate.reason); return; }
         }
+        if (activeJobContext?.status !== 'Closed') { unlockForMoneyEdit(); return; }
+        const closedLbl = activeJobContext?.closed_at ? istDay(activeJobContext.closed_at) : '--';
+        const sameDay = closedLbl === istDay(new Date());
+        document.getElementById('reopenModalInfo').innerText = (sameDay ? 'Same-day reopen' : 'BACK-DATED reopen (closed on ' + closedLbl + ')') + ' — ' + (activeJobContext?.jc_number || '') + '. Logged in: ' + sessionRole.toUpperCase() + '.';
+        document.getElementById('reopenReason').value = '';
+        document.querySelector('input[name="reopenKind"][value="correction"]').checked = true;
+        document.getElementById('reopenKindModal').style.display = 'flex';
+    }
+
+    function confirmReopenKind() {
+        const reason = document.getElementById('reopenReason').value.trim().toUpperCase();
+        if (!reason) { alert('A reason is mandatory. It goes to the audit log.'); return; }
+        const kind = document.querySelector('input[name="reopenKind"]:checked')?.value || 'correction';
+        window._reopenReason = reason;
+        document.getElementById('reopenKindModal').style.display = 'none';
+        if (kind === 'money') {
+            unlockForMoneyEdit();
+            const n = document.getElementById('amendNote'); if (n) n.value = reason;   /* reason carries into the amendment box */
+        } else {
+            unlockForCorrectionOnly();
+        }
+    }
+
+    /* F18 Stage A: correction-only — only the technician selectors become editable. */
+    function unlockForCorrectionOnly() {
+        document.getElementById('lockedBanner').style.display = 'none';
+        document.getElementById('correctionBlock').style.display = 'block';
+        document.getElementById('corrReasonShow').innerText = window._reopenReason || '';
+        const p = document.getElementById('primaryMech'), c = document.getElementById('coMech');
+        [p, c].forEach(el => { el.disabled = false; el.style.background = 'white'; });
+        /* Adding / removing a co-mechanic changes the 50% split (an amount change), so it is not possible here */
+        if (!activeJobContext?.co_mech_id) { c.disabled = true; c.style.background = '#f1f5f9'; }
+        window._corrOld = { mech_id: activeJobContext?.mech_id || '', co_mech_id: activeJobContext?.co_mech_id || '' };
+    }
+
+    /* F18 Stage A: save a technician correction.
+       - job card: only mech_id / co_mech_id (+ who/when) change. Invoice, items, payment untouched.
+       - commission: the figure moves with the job; old rows are NEVER edited or deleted. New "CORRECTION:"
+         rows dated TODAY reverse the old person and credit the right person, each with a remark. If the old
+         person's month was already paid, the reversal simply shows as a deduction in his next payout. */
+    async function saveCorrectionOnly() {
+        const reason = window._reopenReason;
+        if (!reason) return alert('Reason missing. Please reopen the job card again.');
+        const old = window._corrOld || { mech_id: '', co_mech_id: '' };
+        const newP = document.getElementById('primaryMech').value || '';
+        const newC = document.getElementById('coMech').value || '';
+        if (!newP) return alert('A technician (mechanic) is mandatory on a job card.');
+        if (!!old.co_mech_id !== !!newC) return alert('Adding or removing a co-mechanic changes the 50% commission split, which changes amounts.\nUse a "Money-changing edit" for that.');
+        if (newC && newC === newP) return alert('Primary technician and co-mechanic cannot be the same person.');
+        if (newP === old.mech_id && newC === old.co_mech_id) return alert('No technician was changed. Nothing to save.');
+        const btn = document.getElementById('btnSaveCorrection');
+        if (btn) { btn.disabled = true; btn.innerText = 'SAVING…'; }
+        const fail = (m) => { if (btn) { btn.disabled = false; btn.innerText = '💾 SAVE CORRECTION'; } alert(m); };
+        const nm = id => mechanicsCache.find(m => m.id === id)?.name || '(none)';
+        const jcRef = activeJobContext?.jc_number || ('JC-' + targetJobId.split('-')[0].toUpperCase());
+
+        const { data: rows, error: fe } = await supabaseClient.from('staff_ledger')
+            .select('id, mechanic_id, commission_amount, release_status, description')
+            .eq('job_card_id', targetJobId).eq('entry_type', 'Labour Credit');
+        if (fe) return fail('Could not read the commission ledger: ' + fe.message + '\nNothing was changed.');
+        const plan = planCommissionCorrection(rows || [], old, { mech_id: newP, co_mech_id: newC },
+            parseFloat(activeJobContext?.labour_charges) || 0, id => parseFloat(mechanicsCache.find(m => m.id === id)?.commission_rate) || 0);
+
+        const jobUpd = { mech_id: newP || null, co_mech_id: newC || null, last_modified_at: new Date().toISOString(), last_modified_by: sessionRole,
+                         amendment_count: (parseInt(activeJobContext?.amendment_count) || 0) + 1 };
+        const { error: je } = await supabaseClient.from('job_cards').update(jobUpd).eq('id', targetJobId);
+        if (je) return fail('Could not save the technician: ' + je.message + '\nNothing was changed.');
+
+        const today = istDay(new Date());
+        const remarkBase = `CORRECTION: ${jcRef} technician ${nm(old.mech_id)}${old.co_mech_id ? ' + ' + nm(old.co_mech_id) : ''} -> ${nm(newP)}${newC ? ' + ' + nm(newC) : ''}`;
+        const newRows = plan.deltas.map(d => ({
+            mechanic_id: d.mechanic_id, amount: 0, entry_type: 'Labour Credit',
+            description: `${remarkBase} | ${d.delta < 0 ? 'reversal' : 'credit'} Rs ${Math.abs(d.delta)} | by ${sessionRole} | reason: ${reason}`,
+            log_date: today, job_card_id: targetJobId,
+            commission_rate_snap: parseFloat(mechanicsCache.find(m => m.id === d.mechanic_id)?.commission_rate) || 0,
+            commission_amount: d.delta, release_status: plan.releaseStatus
+        }));
+        if (newRows.length) {
+            const { error: le } = await supabaseClient.from('staff_ledger').insert(newRows);
+            if (le) {
+                await supabaseClient.from('job_cards').update({ mech_id: old.mech_id || null, co_mech_id: old.co_mech_id || null }).eq('id', targetJobId);
+                return fail('Commission entries could not be written: ' + le.message + '\nThe technician change was undone. Inform Admin.');
+            }
+        }
+        const { error: ae } = await supabaseClient.from('jc_amendments').insert({
+            job_card_id: targetJobId, amended_by: sessionRole, amendment_note: 'CORRECTION-ONLY: ' + reason,
+            fields_changed: ['mech_id', 'co_mech_id'],
+            values_before: { mech_id: old.mech_id, co_mech_id: old.co_mech_id },
+            values_after: { mech_id: newP, co_mech_id: newC }
+        });
+        Object.assign(activeJobContext, jobUpd);
+        document.getElementById('correctionBlock').style.display = 'none';
+        window._reopenReason = null; window._corrOld = null;
+        lockUserInterface();
+        if (btn) { btn.disabled = false; btn.innerText = '💾 SAVE CORRECTION'; }
+        const lines = plan.deltas.map(d => `${nm(d.mechanic_id)}: ${d.delta < 0 ? '-' : '+'}Rs ${Math.abs(d.delta)}`).join('\n') || 'No commission figure to move.';
+        alert('✅ Technician corrected. Invoice and payment untouched.\nCommission entries (dated today, with remarks):\n' + lines + (ae ? '\n⚠️ Audit note could not be saved: ' + ae.message : ''));
+    }
+
+    /* F18 Stage A: pure calculation (no database) — decides which commission correction rows are needed.
+       The commission FIGURE stays with the job; only the OWNER changes. */
+    function isCorrectionRow(r) { return String(r?.description || '').indexOf('CORRECTION:') === 0; }
+    function planCommissionCorrection(rows, old, nw, labour, rateOf) {
+        const net = {};
+        rows.forEach(r => { net[r.mechanic_id] = (net[r.mechanic_id] || 0) + (parseFloat(r.commission_amount) || 0); });
+        const desired = {};
+        const add = (id, v) => { if (id) desired[id] = (desired[id] || 0) + v; };
+        if (rows.length === 0) {
+            /* nothing was ever credited (e.g. no mechanic at close): credit the chosen person from the labour figure */
+            const hasCo = !!nw.co_mech_id, share = hasCo ? labour / 2 : labour;
+            add(nw.mech_id, share * rateOf(nw.mech_id) / 100);
+            if (hasCo) add(nw.co_mech_id, share * rateOf(nw.co_mech_id) / 100);
+        } else {
+            add(nw.mech_id, old.mech_id ? (net[old.mech_id] || 0) : 0);
+            if (nw.co_mech_id) add(nw.co_mech_id, old.co_mech_id ? (net[old.co_mech_id] || 0) : 0);
+        }
+        const ids = [...new Set([...Object.keys(net), ...Object.keys(desired)])];
+        const deltas = ids.map(id => ({ mechanic_id: id, delta: Math.round(((desired[id] || 0) - (net[id] || 0)) * 100) / 100 }))
+                          .filter(d => Math.abs(d.delta) >= 0.01);
+        const orig = rows.find(r => !isCorrectionRow(r));
+        return { deltas, releaseStatus: (orig && orig.release_status) || 'Released' };
+    }
+
+    async function unlockForMoneyEdit() {
         document.getElementById('lockedBanner').style.display = 'none';
         document.getElementById('adminEditBlock').style.display = 'block';
         document.getElementById('uiPartEntryBlock').style.display = 'flex';
@@ -2783,6 +2958,25 @@ supabaseClient.from('jc_photos').select('id',{count:'exact',head:true}).eq('job_
         if (!mechId || share < 0) return;
         const relStatus = releaseStatus || 'Released';
         const newCommission = share * (rate / 100);
+        /* F18 Stage A: if this job card already has CORRECTION rows (technician was corrected earlier),
+           never edit/delete old rows — add a difference row dated today instead, so history stays intact. */
+        const { data: allRows } = await supabaseClient.from('staff_ledger')
+            .select('id, mechanic_id, commission_amount, release_status, description')
+            .eq('job_card_id', targetJobId).eq('entry_type', 'Labour Credit');
+        if ((allRows || []).some(isCorrectionRow)) {
+            const netNow = allRows.filter(r => r.mechanic_id === mechId).reduce((a, r) => a + (parseFloat(r.commission_amount) || 0), 0);
+            const diffAdd = Math.round((newCommission - netNow) * 100) / 100;
+            if (Math.abs(diffAdd) >= 0.5) {
+                const { error: cErr } = await supabaseClient.from('staff_ledger').insert([{
+                    mechanic_id: mechId, amount: 0, entry_type: 'Labour Credit',
+                    description: `CORRECTION: ${desc} labour changed | ${diffAdd < 0 ? 'reversal' : 'credit'} Rs ${Math.abs(diffAdd)} | by ${sessionRole}`,
+                    log_date: istDay(new Date()), job_card_id: targetJobId, commission_rate_snap: rate,
+                    commission_amount: diffAdd, release_status: relStatus
+                }]);
+                if (cErr) alert('⚠️ Commission ledger write failed: ' + cErr.message + '\nInform Admin.');
+            }
+            return;
+        }
         const { data: existing } = await supabaseClient.from('staff_ledger')
             .select('id, commission_amount')
             .eq('job_card_id', targetJobId)
@@ -2842,6 +3036,27 @@ supabaseClient.from('jc_photos').select('id',{count:'exact',head:true}).eq('job_
             .eq('job_card_id', jobId)
             .eq('entry_type', 'Labour Credit');
         if (fetchErr || !existingRows) return;
+        /* F18 Stage A: when CORRECTION rows exist, a mechanic who is no longer on the job gets a
+           reversal row (dated today) instead of having history deleted. */
+        const { data: fullRows } = await supabaseClient.from('staff_ledger')
+            .select('mechanic_id, commission_amount, release_status, description')
+            .eq('job_card_id', jobId).eq('entry_type', 'Labour Credit');
+        if ((fullRows || []).some(isCorrectionRow)) {
+            const netBy = {};
+            fullRows.forEach(r => { netBy[r.mechanic_id] = (netBy[r.mechanic_id] || 0) + (parseFloat(r.commission_amount) || 0); });
+            const revs = Object.keys(netBy).filter(id => !keep.includes(id) && Math.abs(netBy[id]) >= 0.01).map(id => ({
+                mechanic_id: id, amount: 0, entry_type: 'Labour Credit',
+                description: `CORRECTION: JC mechanic removed | reversal Rs ${Math.abs(Math.round(netBy[id] * 100) / 100)} | by ${sessionRole}`,
+                log_date: istDay(new Date()), job_card_id: jobId, commission_rate_snap: 0,
+                commission_amount: -Math.round(netBy[id] * 100) / 100,
+                release_status: (fullRows.find(r => !isCorrectionRow(r)) || {}).release_status || 'Released'
+            }));
+            if (revs.length) {
+                const { error: rvErr } = await supabaseClient.from('staff_ledger').insert(revs);
+                if (rvErr) alert('⚠️ Could not reverse a commission entry: ' + rvErr.message + '\nInform Admin.');
+            }
+            return;
+        }
         const staleIds = existingRows
             .filter(r => !keep.includes(r.mechanic_id))
             .map(r => r.id);
@@ -2864,6 +3079,7 @@ supabaseClient.from('jc_photos').select('id',{count:'exact',head:true}).eq('job_
         const note = document.getElementById('amendNote')?.value.trim().toUpperCase();
         if (!note) return alert('Amendment reason is mandatory. It will be saved to the audit log.');
 
+        if (!document.getElementById('primaryMech').value) return alert('Select the technician (mechanic) before saving this amendment.');   /* F18 Stage A */
         const mode    = document.getElementById('amendPayMode')?.value || 'Cash';
         if (mode === 'Credit' && isWalkinCustomer()) return alert('Credit billing is not allowed for walk-in customers.');
         const netVal  = parseFloat(document.getElementById('netValuationDisplay').innerText) || 0;
@@ -3465,6 +3681,16 @@ supabaseClient.from('jc_photos').select('id',{count:'exact',head:true}).eq('job_
             alert('⚠️ This Job Card is already closed. Returning to Home.');
             window.location.href = 'index.html';
             return;
+        }
+
+        /* F18 Stage A: a job card cannot be CLOSED without a technician. A missing / "NA" vehicle number
+           only gives a warning. (Saving a still-open draft is not affected.) */
+        if (statusTarget === 'Closed') {
+            if (!document.getElementById('primaryMech').value) { alert('⚠️ Select the technician (mechanic) before closing this job card.\nNothing was saved.'); return; }
+            const vr = String(activeJobContext?.vehicles?.reg_number || '').trim().toUpperCase();
+            if (!vr || vr === 'NA' || vr === 'N/A' || vr === '--') {
+                if (!confirm('⚠️ Vehicle number is missing / "NA" on this job card.\n\nOK = close anyway.   Cancel = go back and correct it (tap the number at the top).')) return;
+            }
         }
 
         const netVal = parseFloat(document.getElementById('netValuationDisplay').innerText) || 0;
