@@ -1320,7 +1320,19 @@
 
     function convertNumberToWords(amount) { const words = { 0:'', 1:'One', 2:'Two', 3:'Three', 4:'Four', 5:'Five', 6:'Six', 7:'Seven', 8:'Eight', 9:'Nine', 10:'Ten', 11:'Eleven', 12:'Twelve', 13:'Thirteen', 14:'Fourteen', 15:'Fifteen', 16:'Sixteen', 17:'Seventeen', 18:'Eighteen', 19:'Nineteen', 20:'Twenty', 30:'Thirty', 40:'Forty', 50:'Fifty', 60:'Sixty', 70:'Seventy', 80:'Eighty', 90:'Ninety' }; let num = Math.floor(amount); if (num === 0) return 'Zero Rupees Only'; function helper(n) { if (n < 20) return words[n]; if (n < 100) return words[Math.floor(n / 10) * 10] + (n % 10 !== 0 ? ' ' + words[n % 10] : ''); if (n < 1000) return words[Math.floor(n / 100)] + ' Hundred' + (n % 100 !== 0 ? ' ' + helper(n % 100) : ''); if (n < 100000) return helper(Math.floor(n / 1000)) + ' Thousand' + (n % 1000 !== 0 ? ' ' + helper(n % 1000) : ''); if (n < 10000000) return helper(Math.floor(n / 100000)) + ' Lakh' + (n % 100000 !== 0 ? ' ' + helper(n % 100000) : ''); return helper(Math.floor(n / 10000000)) + ' Crore' + (n % 10000000 !== 0 ? ' ' + helper(n % 10000000) : ''); } return helper(num) + ' Rupees Only'; }
 
-    async function editVehicleReg() { if(!activeJobContext || !activeJobContext.vehicle_id) return; const newReg = prompt("Enter Correct Vehicle Number:", document.getElementById('regPlate').innerText); if(newReg && newReg.trim() !== '') { await supabaseClient.from('vehicles').update({ reg_number: newReg.trim().toUpperCase() }).eq('id', activeJobContext.vehicle_id); document.getElementById('regPlate').innerText = newReg.trim().toUpperCase(); alert("Updated."); } }
+    async function editVehicleReg() {
+        if(!activeJobContext || !activeJobContext.vehicle_id) return;
+        const newReg = prompt("Enter Correct Vehicle Number:", document.getElementById('regPlate').innerText);
+        if(!newReg || newReg.trim() === '') return;
+        const clean = newReg.trim().toUpperCase();
+        /* B25: check the save really happened, and refresh the in-memory copy so every print uses the new number */
+        const { data: upd, error: updErr } = await supabaseClient.from('vehicles').update({ reg_number: clean }).eq('id', activeJobContext.vehicle_id).select('id,reg_number');
+        if(updErr || !upd || upd.length === 0) { alert("Vehicle number was NOT saved to the database. " + (updErr ? updErr.message : "No record was updated (permission or record problem).") + " Please try again or tell the admin."); return; }
+        if(!activeJobContext.vehicles) activeJobContext.vehicles = {};
+        activeJobContext.vehicles.reg_number = upd[0].reg_number;
+        document.getElementById('regPlate').innerText = upd[0].reg_number;
+        alert("Updated.");
+    }
 
     /* ── PHASE 11A: Change/Correct Vehicle on Open JC ──────────────────────── */
     let _vmCache = null;
