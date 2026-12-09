@@ -776,7 +776,7 @@
         document.getElementById('globalOdometerBlock').style.display = 'flex';
         toggleNewVehicleFields();
         sel.style.display = 'block'; sel.style.background = '#dcfce7'; sel.style.color = '#166534';
-        sel.innerHTML = '✅ Using existing walk-in: ' + esc(Walkin.customerLabel(cust)) + ' <a href="#" onclick="wiClear();return false;" style="color:#b91c1c;margin-left:8px;">✖ clear</a>';
+        sel.innerHTML = '✅ Using existing walk-in: ' + esc(Walkin.customerLabel(cust)) + ' <a href="#" onclick="wiClear();return false;" style="color:#b91c1c;margin-left:8px;">✖ clear</a> <a href="utility-router.html?link=' + encodeURIComponent(Walkin.walkinShort(cust.mobile_number)) + '" target="_blank" style="color:#1d4ed8;margin-left:8px;font-weight:700;">🔗 Link to a mobile number in CRM →</a>';
         document.getElementById('wiResults').innerHTML = '';
         loadIdenticalTwinIntakeData(cust.mobile_number);
         checkRepeatComplaint();
@@ -978,8 +978,13 @@
             try {
                 if (wiExisting) {
                     mobile = wiExisting.mobile_number;
-                    // keep name / area up to date if staff corrected them
-                    await supabaseClient.from('customers').update({ name: name, address: walkinAddress }).eq('mobile_number', mobile);
+                    const realMob = await Walkin.resolveMobile(supabaseClient, mobile);   // linked in CRM meanwhile? use the real number silently
+                    if (realMob && realMob !== mobile) {
+                        mobile = realMob;
+                    } else {
+                        // keep name / area up to date if staff corrected them
+                        await supabaseClient.from('customers').update({ name: name, address: walkinAddress }).eq('mobile_number', mobile);
+                    }
                 } else {
                     mobile = await Walkin.createWalkin(supabaseClient, name, walkinAddress);   // makes WIYYMMNNNN
                     if (wiRepointVehicleId) {
