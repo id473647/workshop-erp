@@ -89,13 +89,13 @@
         <div id="walkinPanel" style="display:none; margin-top:16px; background:#fffbeb; border:1px solid #fcd34d; border-radius:8px; padding:14px;">
             <div style="font-weight:700;color:#92400e;font-size:.85rem;margin-bottom:10px;">🚶 WALK-IN CUSTOMER — a walk-in ID is made when the job card is saved. Customer gave a mobile? Press WALK-IN again to go back.</div>
             <div class="inputs-grid" style="margin-bottom:8px;">
-                <div class="field-group">
-                    <label>Area / Address <span style="color:var(--danger);">*</span></label>
-                    <input type="text" id="jcAddress" placeholder="e.g. GANJ, Bus stand" oninput="this.value=(this.value||'').toUpperCase().replace(/^\s+/,'')">
-                </div>
                 <div class="field-group" style="grid-column:span 2;">
-                    <label>Search vehicle number or walk-in number</label>
-                    <input type="text" id="wiSearch" placeholder="e.g. 4848, MP48AB4848 or 2612001" autocomplete="off" oninput="wiSearchDebounced(this.value)">
+                    <label>1. Search vehicle number (any part), walk-in number, or customer name / area</label>
+                    <input type="text" id="wiSearch" placeholder="e.g. 4848, MP48AB4848, 2612001 or RAMESH" autocomplete="off" oninput="wiSearchDebounced(this.value)">
+                </div>
+                <div class="field-group">
+                    <label>2. Area / Address (new walk-in only) <span style="color:var(--danger);">*</span></label>
+                    <input type="text" id="jcAddress" placeholder="e.g. GANJ, Bus stand" oninput="this.value=(this.value||'').toUpperCase().replace(/^\s+/,'')">
                 </div>
             </div>
             <div id="wiResults" style="max-height:260px;overflow-y:auto;"></div>
@@ -107,7 +107,8 @@
         </div>
 
         <div id="custHistoryPanel" style="display:none; margin-top:20px;">
-            <label style="display:block; margin-bottom:6px;">📋 Last 4 Workshop Transactions</label>
+            <label style="display:block; margin-bottom:6px;">📋 Last 4 Workshop Transactions
+                <a href="#" onclick="window.open('utility-router.html?crm=' + encodeURIComponent(document.getElementById('jcMobile').value.trim()), '_blank'); return false;" style="margin-left:10px; font-size:.78rem; font-weight:700; color:#1d4ed8; text-decoration:underline;">View full history →</a></label>
             <div style="overflow-x:auto; border:1px solid var(--border); border-radius:6px;">
                 <table class="data-table">
                     <thead><tr><th>Ref</th><th>Closed</th><th>Amount</th><th>Mode</th><th>Action</th></tr></thead>
@@ -700,10 +701,15 @@
         q = (q || '').trim();
         // typed plate is carried into the "new vehicle" box so staff do not type it twice
         const plate = Walkin.normalizePlate(q);
-        if (plate.length >= 4 && !wiExisting && document.getElementById('jcVehicleSelect').value === 'NEW') {
+        if (plate.length >= 4 && !/[A-Za-z]{3}/.test(q) && !Walkin.isPlaceholderPlate(plate) && !wiExisting && document.getElementById('jcVehicleSelect').value === 'NEW') {
             document.getElementById('nvReg').value = plate;
         }
         if (plate.length < 3 && !Walkin.walkinIdFromShort(q)) { box.innerHTML = ''; wiRows = []; return; }
+        if (Walkin.isPlaceholderPlate(q) && !Walkin.walkinIdFromShort(q)) {
+            wiRows = [];
+            box.innerHTML = '<div style="padding:8px;color:#92400e;font-size:.82rem;">"' + esc(q) + '" looks like a no-plate entry (NA / 0000), which many vehicles share, so it cannot be searched. Search the customer\'s name or area instead, or continue as a NEW walk-in.</div>';
+            return;
+        }
         box.innerHTML = '<div style="padding:8px;color:#64748b;font-size:.82rem;">Searching…</div>';
         let rows = [];
         try { rows = await Walkin.search(supabaseClient, q); }
@@ -721,8 +727,9 @@
                 const vTxt = v ? (esc(v.reg_number) + ' — ' + esc((v.brand || '') + ' ' + (v.make_model || '')) + (v.color ? ' (' + esc(v.color) + ')' : '')) : '<i>no vehicle saved</i>';
                 const cm = r.customer.mobile_number || r.customer.customer_mobile;
                 const who = r.kind === 'old' ? 'Walk-in (old record)' : r.kind === 'registered' ? esc(r.customer.name || '') + ' (mobile ending ' + esc(String(cm).slice(-4)) + ')' : esc(Walkin.customerLabel(r.customer));
+                const lastTxt = r.last ? ('Last bill: ₹' + Math.round(r.last.total_invoice_value || 0) + ' on ' + new Date(r.last.closed_at || r.last.created_at).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: '2-digit' }) + (r.last.status === 'Open' ? ' (job card still open)' : '')) : (v ? 'No bill yet' : '');
                 return '<div onclick="wiPick(' + i + ')" style="cursor:pointer;padding:8px 10px;border:1px solid #e2e8f0;border-radius:6px;margin-bottom:4px;background:#fff;font-size:.82rem;display:flex;justify-content:space-between;gap:8px;align-items:center;flex-wrap:wrap;">' +
-                       '<span><strong>' + vTxt + '</strong><br><span style="color:#475569;">' + who + '</span></span>' + tag[r.kind] + '</div>';
+                       '<span><strong>' + vTxt + '</strong><br><span style="color:#475569;">' + who + '</span><br><span style="color:#0369a1;font-size:.75rem;">' + lastTxt + '</span></span>' + tag[r.kind] + '</div>';
             }).join('');
     }
 
@@ -941,7 +948,8 @@
                     return alert("Registration No and Vehicle selection are required.");
                 // same plate already saved somewhere? make staff look before creating a duplicate
                 const _plate = document.getElementById('nvReg').value.trim().toUpperCase().replace(/\s+/g, '');
-                const { data: _dups } = await supabaseClient.from('vehicles').select('id,reg_number,customer_mobile').eq('reg_number', _plate).limit(3);
+                /* no-plate entries (NA / 0000 / MP48NA) are shared by many vehicles - never a duplicate */
+                const { data: _dups } = Walkin.isPlaceholderPlate(_plate) ? { data: [] } : await supabaseClient.from('vehicles').select('id,reg_number,customer_mobile').eq('reg_number', _plate).limit(3);
                 if (_dups && _dups.length) {
                     if (!confirm('⚠️ The number ' + _plate + ' is ALREADY saved in the system (' + _dups.length + ' record(s)).\n\nUse the search list above to pick it instead.\n\nOK = still create it as a NEW vehicle\nCancel = go back and search')) return;
                 }
