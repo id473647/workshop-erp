@@ -46,6 +46,17 @@
   }
   function normalizePlate(s) { return String(s || '').toUpperCase().replace(/[\s\-\.]/g, ''); }
 
+  /* "No plate" placeholders staff type when a vehicle has no number: NA, N/A, 0000, MP48NA, MP480000 ...
+     They are shared by many different vehicles, so they must never be used to search, match or warn about duplicates. */
+  function isPlaceholderPlate(s) {
+    var p = normalizePlate(s).replace(/\//g, '');
+    if (!p) return true;
+    if (/^(NA|NIL|NONE|NOPLATE|NOPLT|NOREG|NEW|UNKNOWN|TEMP)$/.test(p)) return true;
+    if (/^[A-Z]{2}\d{1,2}NA$/.test(p)) return true;
+    if (/0{4,}$/.test(p)) return true;
+    return false;
+  }
+
   /* Make the next walk-in customer. Returns the new WI id. */
   async function createWalkin(sb, name, address) {
     var r = await sb.rpc('create_walkin', { p_name: name, p_address: address });
@@ -65,6 +76,7 @@
     var out = [];
     var plate = normalizePlate(q);
     var wid = walkinIdFromShort(q);
+    var nameLike = /[A-Za-z]{3}/.test(q) && !isPlaceholderPlate(q);   /* 3+ letters in a row = a name/area, not a plate */
     function kindOf(m) { return isWalkinId(m) ? 'walkin' : (isOldWalkin(m) ? 'old' : 'registered'); }
     if (wid) {
       var c = await sb.from('customers').select('mobile_number,name,address,vehicles(id,reg_number,brand,make_model,color)').eq('mobile_number', wid).maybeSingle();
@@ -74,15 +86,41 @@
         vs.forEach(function (v) { out.push({ vehicle: v, customer: c.data, kind: 'walkin' }); });
       }
     }
-    if (plate.length >= 3) {
+    if (plate.length >= 3 && !isPlaceholderPlate(plate)) {
       var r = await sb.from('vehicles').select('id,reg_number,brand,make_model,color,customer_mobile,customers(mobile_number,name,address)')
         .ilike('reg_number', '%' + plate.replace(/[%_]/g, '') + '%').limit(30);
-      (r.data || []).forEach(function (v) {
+      (r.data || []).filter(function (v) { return !isPlaceholderPlate(v.reg_number); }).forEach(function (v) {
         var cu = v.customers || { mobile_number: v.customer_mobile, name: '', address: '' };
         if (out.some(function (o) { return o.vehicle && o.vehicle.id === v.id; })) return;
         out.push({ vehicle: v, customer: cu, kind: kindOf(v.customer_mobile) });
       });
     }
+    /* customer NAME or AREA (e.g. RAMESH, GANJ) - for people with no plate and no mobile */
+    if (nameLike) {
+      var term = q.replace(/[%_,()*]/g, ' ').trim();
+      var nr = await sb.from('customers').select('mobile_number,name,address,vehicles(id,reg_number,brand,make_model,color)')
+        .or('name.ilike.%' + term + '%,address.ilike.%' + term + '%').limit(20);
+      (nr.data || []).forEach(function (c) {
+        var vs = c.vehicles || [], k = kindOf(c.mobile_number);
+        if (!vs.length) { out.push({ vehicle: null, customer: c, kind: k }); return; }
+        vs.forEach(function (v) {
+          if (out.some(function (o) { return o.vehicle && o.vehicle.id === v.id; })) return;
+          out.push({ vehicle: v, customer: c, kind: k });
+        });
+      });
+    }
+    /* last bill (amount + date) of each vehicle found - helps staff pick the right one */
+    try {
+      var ids = out.filter(function (o) { return o.vehicle; }).map(function (o) { return o.vehicle.id; });
+      if (ids.length) {
+        var jr = await sb.from('job_cards').select('vehicle_id,total_invoice_value,created_at,closed_at,status')
+          .in('vehicle_id', ids).order('created_at', { ascending: false }).limit(400);
+        var seen = {};
+        (jr.data || []).forEach(function (j) { if (j.status !== 'Cancelled' && !seen[j.vehicle_id]) seen[j.vehicle_id] = j; });
+        out.forEach(function (o) { o.last = o.vehicle ? (seen[o.vehicle.id] || null) : null; });
+      }
+    } catch (e) { /* last-bill info is optional */ }
+    out = out.slice(0, 40);
     /* exact full-plate matches first */
     out.sort(function (a, b) {
       var ea = a.vehicle && normalizePlate(a.vehicle.reg_number) === plate ? 0 : 1;
@@ -94,6 +132,6 @@
 
   w.Walkin = { isWalkinId: isWalkinId, isOldWalkin: isOldWalkin, isRealMobile: isRealMobile,
     walkinShort: walkinShort, walkinIdFromShort: walkinIdFromShort, customerLabel: customerLabel,
-    mobileDisplay: mobileDisplay, normalizePlate: normalizePlate,
+    mobileDisplay: mobileDisplay, normalizePlate: normalizePlate, isPlaceholderPlate: isPlaceholderPlate,
     createWalkin: createWalkin, convertWalkin: convertWalkin, search: walkinSearch };
 })(window);
