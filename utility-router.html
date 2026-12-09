@@ -129,7 +129,7 @@
     <div id="wsCustomers" class="card-panel utility-workspace">
         <div class="block-title">Customer Relationship Manager</div>
         <div class="inputs-grid" style="background:#f8fafc; padding:16px; border-radius:8px;">
-            <div class="field-group" style="flex:2;"><label>Search Profile (Mobile or Name)</label><input type="text" id="crmSearch" placeholder="Type to search..." oninput="searchCRM()"></div>
+            <div class="field-group" style="flex:2;"><label>Search Profile (Mobile, Name, Vehicle No. or Walk-in No.)</label><input type="text" id="crmSearch" placeholder="Type to search..." oninput="searchCRM()"></div>
             <button class="btn-action" style="background:var(--success);" onclick="searchCRM()">SEARCH</button>
         </div>
         <div id="crmResults" style="margin-top:20px;"></div>
@@ -327,7 +327,10 @@
         if (crmMobile && crmMobile.length >= 10) {
             openWorkspaceTarget('wsCustomers');
             document.getElementById('crmSearch').value = crmMobile;
-            searchCRM();
+            const pr = searchCRM();
+            if (new URLSearchParams(window.location.search).get('tab') === 'history') {
+                pr.then(() => { const hb = document.querySelector('[id^="histTabBtn_"]'); if (hb) hb.click(); });
+            }
         }
     };
 
@@ -393,8 +396,22 @@
         const query = document.getElementById('crmSearch').value.trim();
         const resBox = document.getElementById('crmResults');
         if (query.length < 3) return resBox.innerHTML = '<p style="text-align:center; color:#64748b;">Type at least 3 characters to search.</p>';
-        const { data: custs, error } = await supabaseClient.from('customers').select('*, vehicles(*)').or(`mobile_number.ilike.%${query}%,name.ilike.%${query}%`).limit(5);
+        /* F20: also find customers by VEHICLE NUMBER (any part) and by the 7/8-digit WALK-IN number */
+        crmVehFilter = {};
+        const extraMobiles = [];
+        const qPlate = Walkin.normalizePlate(query), wid = Walkin.walkinIdFromShort(query);
+        if (wid) extraMobiles.push(wid);
+        if (qPlate.length >= 3 && !Walkin.isPlaceholderPlate(qPlate)) {
+            const { data: pv } = await supabaseClient.from('vehicles').select('id,customer_mobile').ilike('reg_number', '%' + qPlate.replace(/[%_,()*]/g, '') + '%').limit(40);
+            (pv || []).forEach(v => { if (!v.customer_mobile) return; if (!extraMobiles.includes(v.customer_mobile)) extraMobiles.push(v.customer_mobile); (crmVehFilter[v.customer_mobile] = crmVehFilter[v.customer_mobile] || []).push(v.id); });
+        }
+        const safeQ = query.replace(/[,()%*]/g, ' ');
+        let orExpr = `mobile_number.ilike.%${safeQ}%,name.ilike.%${safeQ}%`;
+        if (extraMobiles.length) orExpr += `,mobile_number.in.(${extraMobiles.join(',')})`;
+        const { data: custs0, error } = await supabaseClient.from('customers').select('*, vehicles(*)').or(orExpr).limit(8);
         if (error) return resBox.innerHTML = `<p style="text-align:center; color:var(--danger);">Error: ${error.message}</p>`;
+        /* old no-name walk-in cards (0000000000) hold hundreds of vehicles: show only the vehicles that matched the search */
+        const custs = (custs0 || []).map(c => c.mobile_number === '0000000000' ? Object.assign({}, c, { vehicles: (c.vehicles || []).filter(v => (crmVehFilter['0000000000'] || []).includes(v.id)) }) : c);
         resBox.innerHTML = '';
         if (!custs || custs.length === 0) return resBox.innerHTML = '<p style="text-align:center; color:var(--danger);">No profile found.</p>';
         let html = '';
@@ -404,7 +421,7 @@
                 vHtml += `<div style="border:1px solid #e2e8f0; border-radius:6px; padding:10px; margin-bottom:8px; background:#f8fafc;"><div style="display:flex; justify-content:space-between; margin-bottom:8px;"><strong style="color:var(--primary);">🏍️ ${v.reg_number} (${v.make_model})</strong><button onclick="unmapVehicle('${v.id}')" style="background:none; border:none; color:var(--danger); cursor:pointer; font-weight:bold;">[UNMAP]</button></div><div style="display:grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap:8px;"><input type="text" id="vehReg_${v.id}" value="${v.reg_number}" style="padding:6px; font-size:0.8rem;" oninput="this.value=this.value.toUpperCase()"><input type="text" id="vehMod_${v.id}" value="${v.make_model||''}" style="padding:6px; font-size:0.8rem;" oninput="this.value=this.value.toUpperCase()"><input type="text" id="vehCol_${v.id}" value="${v.color||''}" placeholder="Color" style="padding:6px; font-size:0.8rem;" oninput="this.value=this.value.toUpperCase()"><input type="text" id="vehChs_${v.id}" value="${v.chassis_number||''}" placeholder="Chassis" style="padding:6px; font-size:0.8rem;" oninput="this.value=this.value.toUpperCase()"><input type="text" id="vehEng_${v.id}" value="${v.engine_number||''}" placeholder="Engine" style="padding:6px; font-size:0.8rem;" oninput="this.value=this.value.toUpperCase()"><input type="number" id="vehOdo_${v.id}" value="${v.odometer||''}" placeholder="Odometer" style="padding:6px; font-size:0.8rem;"></div><button onclick="updateVehicleDetails('${v.id}')" style="margin-top:8px; background:var(--info); color:white; border:none; padding:4px 10px; border-radius:4px; font-size:0.75rem; cursor:pointer;">SAVE VEHICLE</button></div>`;
             });
             if (!vHtml) vHtml = '<p style="margin:0; color:#64748b; font-size:0.8rem;">No vehicles linked.</p>';
-            html += `<div style="border:1px solid var(--info); border-radius:8px; margin-bottom:20px; background:white; overflow:hidden;"><div class="crm-tab-bar" style="background:#f0f9ff; padding:10px 10px 0 10px; margin-bottom:0; justify-content:space-between; align-items:center;"><div style="display:flex;"><button class="crm-tab-btn active" onclick="switchCrmTab('${c.mobile_number}', 'prof', event)">👤 Profile & Vehicles</button><button class="crm-tab-btn" onclick="switchCrmTab('${c.mobile_number}', 'ledg', event); loadCrmLedger('${c.mobile_number}')">📋 Billing Ledger</button></div><span id="creditBal_${c.mobile_number}" style="font-size:0.8rem; font-weight:bold; color:#b91c1c; background:#fee2e2; padding:4px 10px; border-radius:6px; border:1px solid #fca5a5; margin-right:8px;">Credit Balance: ₹…</span></div><div id="crm_prof_${c.mobile_number}" class="crm-tab-content active" style="padding:16px;"><div style="display:flex; gap:16px; margin-bottom:16px; flex-wrap:wrap;"><div style="flex:1; min-width:120px;"><label>Mobile Number</label><input type="text" value="${c.mobile_number}" readonly style="background:#f1f5f9; width:100%;"></div><div style="flex:2; min-width:200px;"><label>Full Name</label><input type="text" id="updName_${c.mobile_number}" value="${c.name}" oninput="this.value=this.value.toUpperCase()" style="width:100%;"></div><div style="flex:1; min-width:120px;"><label>Tier</label><select id="updCat_${c.mobile_number}" style="width:100%;"><option value="Regular" ${c.category==='Regular'?'selected':''}>Regular Tier</option><option value="Silver" ${c.category==='Silver'?'selected':''}>Silver Tier</option><option value="Gold" ${c.category==='Gold'?'selected':''}>Gold Tier</option></select></div></div><div style="display:flex; gap:16px; margin-bottom:16px; flex-wrap:wrap;"><div style="flex:3; min-width:250px;"><label>Address</label><input type="text" id="updAddr_${c.mobile_number}" value="${c.address||''}" style="width:100%;"></div><div style="flex:1; display:flex; align-items:flex-end; min-width:150px;"><button class="btn-action" onclick="updateCustomer('${c.mobile_number}')">SAVE PROFILE</button></div></div><h4 style="margin:0 0 8px 0; color:var(--primary);">Mapped Vehicles</h4>${vHtml}</div><div id="crm_ledg_${c.mobile_number}" class="crm-tab-content" style="padding:16px;"><div style="background:#fef3c7; padding:12px; border-radius:6px; border:1px solid #fde68a; margin-bottom:12px; display:flex; gap:12px; align-items:flex-end; flex-wrap:wrap;"><div style="flex:1; min-width:150px;"><label>Opening Balance Debt (₹)</label><input type="number" id="ob_${c.mobile_number}" placeholder="Amount" style="width:100%; padding:10px; border:1px solid var(--border); border-radius:6px;"></div><button class="btn-action" style="background:#d97706; width:auto;" onclick="setOpeningBalance('${c.mobile_number}', '${c.name.replace(/'/g,"\\'")}')">SET OPENING BALANCE</button></div><div id="ledgerHeader_${c.mobile_number}" style="background:#f8fafc; border:1px solid var(--border); padding:12px; border-radius:6px; margin-bottom:16px; display:none;"><h4 style="margin:0 0 8px 0; color:#b45309;">DEBT RECOVERY SNAPSHOT</h4><div style="display:grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap:10px; font-weight:bold; font-size:0.9rem;"><div style="color:var(--danger);">Total Due: <br>₹<span id="totDue_${c.mobile_number}">0</span></div><div style="color:var(--service);">Workshop: <br>₹<span id="wsDue_${c.mobile_number}">0</span></div><div style="color:var(--success);">Green: <br>₹<span id="grnDue_${c.mobile_number}">0</span></div><div style="color:var(--moped);">Moped: <br>₹<span id="mopDue_${c.mobile_number}">0</span></div></div></div><div class="no-print" style="display:flex; gap:10px; margin-bottom:16px; background:#f8fafc; padding:10px; border-radius:6px; flex-wrap:wrap;"><input type="date" id="fltSt_${c.mobile_number}"><input type="date" id="fltEnd_${c.mobile_number}"><button class="btn-action" style="padding:8px 16px; width:auto;" onclick="loadCrmLedger('${c.mobile_number}')">RUN LEDGER</button><button class="btn-action" style="background:#15803d; padding:8px 16px; width:auto; margin-left:auto;" onclick="exportLedgerCsv('${c.mobile_number}')">📊 Excel</button><button class="btn-action" style="background:var(--primary); padding:8px 16px; width:auto;" onclick="window.print()">🖨️ PDF</button></div><div id="printableLedgerArea"><div id="ledgContent_${c.mobile_number}">Select date range and click RUN LEDGER...</div></div></div></div>`;
+            html += `<div style="border:1px solid var(--info); border-radius:8px; margin-bottom:20px; background:white; overflow:hidden;"><div class="crm-tab-bar" style="background:#f0f9ff; padding:10px 10px 0 10px; margin-bottom:0; justify-content:space-between; align-items:center;"><div style="display:flex;"><button class="crm-tab-btn active" onclick="switchCrmTab('${c.mobile_number}', 'prof', event)">👤 Profile & Vehicles</button><button class="crm-tab-btn" onclick="switchCrmTab('${c.mobile_number}', 'ledg', event); loadCrmLedger('${c.mobile_number}')">📋 Billing Ledger</button><button class="crm-tab-btn" id="histTabBtn_${c.mobile_number}" onclick="switchCrmTab('${c.mobile_number}', 'hist', event); loadCrmHistory('${c.mobile_number}')">🧾 Service History</button></div><span id="creditBal_${c.mobile_number}" style="font-size:0.8rem; font-weight:bold; color:#b91c1c; background:#fee2e2; padding:4px 10px; border-radius:6px; border:1px solid #fca5a5; margin-right:8px;">Credit Balance: ₹…</span></div><div id="crm_prof_${c.mobile_number}" class="crm-tab-content active" style="padding:16px;"><div style="display:flex; gap:16px; margin-bottom:16px; flex-wrap:wrap;"><div style="flex:1; min-width:120px;"><label>Mobile Number</label><input type="text" value="${c.mobile_number}" readonly style="background:#f1f5f9; width:100%;"></div><div style="flex:2; min-width:200px;"><label>Full Name</label><input type="text" id="updName_${c.mobile_number}" value="${c.name}" oninput="this.value=this.value.toUpperCase()" style="width:100%;"></div><div style="flex:1; min-width:120px;"><label>Tier</label><select id="updCat_${c.mobile_number}" style="width:100%;"><option value="Regular" ${c.category==='Regular'?'selected':''}>Regular Tier</option><option value="Silver" ${c.category==='Silver'?'selected':''}>Silver Tier</option><option value="Gold" ${c.category==='Gold'?'selected':''}>Gold Tier</option></select></div></div><div style="display:flex; gap:16px; margin-bottom:16px; flex-wrap:wrap;"><div style="flex:3; min-width:250px;"><label>Address</label><input type="text" id="updAddr_${c.mobile_number}" value="${c.address||''}" style="width:100%;"></div><div style="flex:1; display:flex; align-items:flex-end; min-width:150px;"><button class="btn-action" onclick="updateCustomer('${c.mobile_number}')">SAVE PROFILE</button></div></div><h4 style="margin:0 0 8px 0; color:var(--primary);">Mapped Vehicles</h4>${vHtml}</div><div id="crm_hist_${c.mobile_number}" class="crm-tab-content" style="padding:16px;"><div id="hist_body_${c.mobile_number}" style="color:#64748b;">Open this tab to load the history.</div></div><div id="crm_ledg_${c.mobile_number}" class="crm-tab-content" style="padding:16px;"><div style="background:#fef3c7; padding:12px; border-radius:6px; border:1px solid #fde68a; margin-bottom:12px; display:flex; gap:12px; align-items:flex-end; flex-wrap:wrap;"><div style="flex:1; min-width:150px;"><label>Opening Balance Debt (₹)</label><input type="number" id="ob_${c.mobile_number}" placeholder="Amount" style="width:100%; padding:10px; border:1px solid var(--border); border-radius:6px;"></div><button class="btn-action" style="background:#d97706; width:auto;" onclick="setOpeningBalance('${c.mobile_number}', '${c.name.replace(/'/g,"\\'")}')">SET OPENING BALANCE</button></div><div id="ledgerHeader_${c.mobile_number}" style="background:#f8fafc; border:1px solid var(--border); padding:12px; border-radius:6px; margin-bottom:16px; display:none;"><h4 style="margin:0 0 8px 0; color:#b45309;">DEBT RECOVERY SNAPSHOT</h4><div style="display:grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap:10px; font-weight:bold; font-size:0.9rem;"><div style="color:var(--danger);">Total Due: <br>₹<span id="totDue_${c.mobile_number}">0</span></div><div style="color:var(--service);">Workshop: <br>₹<span id="wsDue_${c.mobile_number}">0</span></div><div style="color:var(--success);">Green: <br>₹<span id="grnDue_${c.mobile_number}">0</span></div><div style="color:var(--moped);">Moped: <br>₹<span id="mopDue_${c.mobile_number}">0</span></div></div></div><div class="no-print" style="display:flex; gap:10px; margin-bottom:16px; background:#f8fafc; padding:10px; border-radius:6px; flex-wrap:wrap;"><input type="date" id="fltSt_${c.mobile_number}"><input type="date" id="fltEnd_${c.mobile_number}"><button class="btn-action" style="padding:8px 16px; width:auto;" onclick="loadCrmLedger('${c.mobile_number}')">RUN LEDGER</button><button class="btn-action" style="background:#15803d; padding:8px 16px; width:auto; margin-left:auto;" onclick="exportLedgerCsv('${c.mobile_number}')">📊 Excel</button><button class="btn-action" style="background:var(--primary); padding:8px 16px; width:auto;" onclick="window.print()">🖨️ PDF</button></div><div id="printableLedgerArea"><div id="ledgContent_${c.mobile_number}">Select date range and click RUN LEDGER...</div></div></div></div>`;
         }
         resBox.innerHTML = html;
         for (const c of custs) { computeAndShowCreditBalance(c.mobile_number); }
@@ -421,6 +438,121 @@
     async function updateCustomer(mobile) { const data={name:document.getElementById(`updName_${mobile}`).value.trim().toUpperCase(),category:document.getElementById(`updCat_${mobile}`).value,address:document.getElementById(`updAddr_${mobile}`).value}; const{error}=await supabaseClient.from('customers').update(data).eq('mobile_number',mobile); if(error)alert('Error: '+error.message); else alert('Profile Updated'); }
     async function unmapVehicle(vid) { if(confirm('Remove this vehicle from the profile?')){const{error}=await supabaseClient.from('vehicles').delete().eq('id',vid);if(error)alert('Error: '+error.message);else searchCRM();} }
     async function setOpeningBalance(mobile,name) { const amt=parseFloat(document.getElementById(`ob_${mobile}`).value)||0; if(amt<=0)return; const{error}=await supabaseClient.from('credit_payments').insert({customer_mobile:mobile,amount_paid:-amt,payment_mode:'Opening Balance',note:'Opening Balance',paid_by_role:activeSessionRole}); if(error)return alert('Error: '+error.message); alert('Opening Balance Logged'); document.getElementById(`ob_${mobile}`).value=''; computeAndShowCreditBalance(mobile); }
+
+
+    /* ══ F20: CRM SERVICE HISTORY TAB ═════════════════════════════════════════════
+       Every job card and POS sale of the customer, any payment mode.
+       Default = 5 most recent; a date range shows everything in that range; Excel / PDF of what is shown.
+       Columns: Date | Doc no. | Vehicle | Amount (+ red DUE) | Mechanic.
+       Scope by login: admin & service see everything; green / moped see only their own POS sales. */
+    let crmVehFilter = {}, crmHistState = {}, crmMechCache = null;
+    function hEsc(s) { return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])); }
+    function hDay(d) { return new Date(d).toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' }); }
+    function hShow(d) { return new Date(d).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: '2-digit', timeZone: 'Asia/Kolkata' }); }
+    async function crmMechNames() {
+        if (!crmMechCache) { const { data } = await supabaseClient.from('mechanics').select('id,name'); crmMechCache = {}; (data || []).forEach(m => { crmMechCache[m.id] = m.name; }); }
+        return crmMechCache;
+    }
+    async function loadCrmHistory(mobile) {
+        const box = document.getElementById('hist_body_' + mobile); if (!box) return;
+        const vids = crmVehFilter[mobile];
+        const isPool = mobile === '0000000000';
+        if (isPool && !(vids && vids.length)) { box.innerHTML = '<div style="padding:12px;background:#f1f5f9;border-radius:6px;color:#475569;">These are old walk-in records with no name or number. Search by VEHICLE NUMBER to see their history.</div>'; return; }
+        box.innerHTML = 'Loading history…';
+        const role = activeSessionRole;
+        const wantJC = role === 'admin' || role === 'service';
+        const wantPOS = !isPool && ['admin', 'service', 'green', 'moped'].includes(role);
+        try {
+            let jq = null, pq = null;
+            if (wantJC) { jq = supabaseClient.from('job_cards').select('id,jc_number,created_at,closed_at,status,total_invoice_value,payment_mode,credit_amount,mech_id,vehicle_id,vehicles(reg_number,make_model)').eq('customer_mobile', mobile).neq('status', 'Cancelled').order('created_at', { ascending: false }).limit(1000); if (isPool) jq = jq.in('vehicle_id', vids); }
+            if (wantPOS) { pq = supabaseClient.from('counter_sales').select('id,created_at,closed_at,status,total_amount,payment_mode,credit_amount,source_role').eq('customer_mobile', mobile).neq('status', 'Cancelled').order('created_at', { ascending: false }).limit(1000); if (role === 'green' || role === 'moped') pq = pq.eq('source_role', role); }
+            const [jr, pr, payr, mech] = await Promise.all([jq || { data: [] }, pq || { data: [] }, supabaseClient.from('credit_payments').select('job_card_id,sale_id,amount_paid').eq('customer_mobile', mobile), crmMechNames()]);
+            if (jr.error || pr.error) throw new Error((jr.error || pr.error).message);
+            const pays = payr.data || [];
+            const paidFor = (key, id) => pays.filter(p => p[key] === id).reduce((a, p) => a + (parseFloat(p.amount_paid) || 0), 0);
+            const rows = [];
+            (jr.data || []).forEach(j => {
+                const total = parseFloat(j.total_invoice_value) || 0;
+                const cr = parseFloat(j.credit_amount) || (j.payment_mode === 'Credit' ? total : 0);
+                const due = j.status === 'Closed' ? Math.max(0, Math.round((cr - paidFor('job_card_id', j.id)) * 100) / 100) : 0;
+                const d = j.closed_at || j.created_at;
+                rows.push({ day: hDay(d), ts: new Date(d).getTime(), type: 'JC', id: j.id, doc: j.jc_number || ('JC-' + j.id.split('-')[0].toUpperCase()), open: j.status === 'Open',
+                    vehicle: j.vehicles ? ((j.vehicles.reg_number || '') + ' ' + (j.vehicles.make_model || '')).trim() : '', amount: total, due: due, mechanic: mech[j.mech_id] || '' });
+            });
+            (pr.data || []).forEach(sl => {
+                const total = parseFloat(sl.total_amount) || 0;
+                const cr = parseFloat(sl.credit_amount) || (sl.payment_mode === 'Credit' ? total : 0);
+                const due = sl.status === 'Closed' ? Math.max(0, Math.round((cr - paidFor('sale_id', sl.id)) * 100) / 100) : 0;
+                const d = sl.closed_at || sl.created_at;
+                rows.push({ day: hDay(d), ts: new Date(d).getTime(), type: 'POS', id: sl.id, doc: 'POS-' + sl.id.split('-')[0].toUpperCase(), open: sl.status === 'Open', vehicle: '', amount: total, due: due, mechanic: '' });
+            });
+            rows.sort((a, b) => b.ts - a.ts);
+            crmHistState[mobile] = { rows: rows, from: '', to: '', capped: (jr.data || []).length >= 1000 || (pr.data || []).length >= 1000 };
+            renderCrmHistory(mobile);
+        } catch (e) { box.innerHTML = '<div style="color:var(--danger);">Could not load history: ' + hEsc(e.message) + '</div>'; }
+    }
+    function crmHistView(mobile) {
+        const st = crmHistState[mobile]; if (!st) return { rows: [], ranged: false, total: 0 };
+        if (st.from || st.to) return { rows: st.rows.filter(r => (!st.from || r.day >= st.from) && (!st.to || r.day <= st.to)), ranged: true, total: st.rows.length };
+        return { rows: st.rows.slice(0, 5), ranged: false, total: st.rows.length };
+    }
+    function renderCrmHistory(mobile) {
+        const box = document.getElementById('hist_body_' + mobile); const st = crmHistState[mobile]; if (!box || !st) return;
+        const v = crmHistView(mobile);
+        const btn = (lbl, fn) => '<button onclick="' + fn + '" style="padding:5px 10px;border:1px solid #cbd5e1;background:#fff;border-radius:5px;font-size:.75rem;font-weight:700;cursor:pointer;">' + lbl + '</button>';
+        let h = '<div style="display:flex;flex-wrap:wrap;gap:8px;align-items:flex-end;margin-bottom:10px;background:#f8fafc;padding:10px;border-radius:6px;border:1px solid #e2e8f0;">' +
+            '<div><label style="font-size:.7rem;font-weight:700;color:#64748b;display:block;">FROM</label><input type="date" id="hf_' + mobile + '" value="' + st.from + '" style="padding:6px;"></div>' +
+            '<div><label style="font-size:.7rem;font-weight:700;color:#64748b;display:block;">TO</label><input type="date" id="ht_' + mobile + '" value="' + st.to + '" style="padding:6px;"></div>' +
+            btn('SEARCH', "applyCrmRange('" + mobile + "')") + btn('Today', "setCrmRange('" + mobile + "',1)") + btn('7 days', "setCrmRange('" + mobile + "',7)") + btn('30 days', "setCrmRange('" + mobile + "',30)") + btn('3 months', "setCrmRange('" + mobile + "',90)") + btn('1 year', "setCrmRange('" + mobile + "',365)") + btn('Last 5 only', "setCrmRange('" + mobile + "',0)") +
+            '<span style="flex:1"></span>' + btn('⬇ Excel', "exportCrmHistory('" + mobile + "','xlsx')") + btn('⬇ PDF', "exportCrmHistory('" + mobile + "','pdf')") + '</div>';
+        h += '<div style="font-size:.78rem;color:#64748b;margin-bottom:6px;">' + (v.ranged ? v.rows.length + ' record(s) in the chosen dates.' : 'Showing the ' + v.rows.length + ' most recent of ' + v.total + '. Choose dates to see more.') + (st.capped ? ' (Only the latest 1000 are loaded.)' : '') + '</div>';
+        if (!v.rows.length) { h += '<div style="padding:14px;text-align:center;color:#64748b;">No records.</div>'; }
+        else {
+            h += '<div style="overflow-x:auto;"><table class="data-table" style="width:100%;"><thead><tr><th>Date</th><th>JC / Invoice</th><th>Vehicle</th><th style="text-align:right;">Amount</th><th>Mechanic</th></tr></thead><tbody>';
+            v.rows.forEach(r => {
+                const doc = r.type === 'JC' ? '<a href="billing.html?id=' + encodeURIComponent(r.id) + '" target="_blank" style="color:var(--info);font-weight:bold;text-decoration:none;">' + hEsc(r.doc) + '</a>' : hEsc(r.doc);
+                h += '<tr><td style="white-space:nowrap;">' + hShow(r.ts) + '</td><td>' + doc + (r.open ? ' <span style="background:#e2e8f0;color:#475569;font-size:.65rem;padding:1px 5px;border-radius:3px;">OPEN</span>' : '') + '</td><td>' + hEsc(r.vehicle || '—') + '</td>' +
+                    '<td style="text-align:right;font-weight:bold;white-space:nowrap;">₹' + Math.round(r.amount) + (r.due > 0 ? ' <span style="background:#fee2e2;color:#b91c1c;border:1px solid #fca5a5;font-size:.68rem;padding:1px 6px;border-radius:4px;">DUE ₹' + Math.round(r.due) + '</span>' : '') + '</td><td>' + hEsc(r.mechanic || '—') + '</td></tr>';
+            });
+            h += '</tbody></table></div>';
+        }
+        box.innerHTML = h;
+    }
+    function applyCrmRange(mobile) {
+        const st = crmHistState[mobile]; if (!st) return;
+        const f = document.getElementById('hf_' + mobile).value, t = document.getElementById('ht_' + mobile).value;
+        if (f && t && f > t) return alert('"From" date is after "To" date.');
+        st.from = f; st.to = t; renderCrmHistory(mobile);
+    }
+    function setCrmRange(mobile, days) {
+        const st = crmHistState[mobile]; if (!st) return;
+        if (!days) { st.from = ''; st.to = ''; } else { const t = hDay(new Date()); const f = hDay(new Date(Date.now() - (days - 1) * 86400000)); st.from = f; st.to = t; }
+        renderCrmHistory(mobile);
+    }
+    function crmHistFileTitle(mobile) {
+        const nm = (document.getElementById('updName_' + mobile) || {}).value || '';
+        return { name: nm, who: Walkin.mobileDisplay(mobile), st: crmHistState[mobile] };
+    }
+    function exportCrmHistory(mobile, kind) {
+        const v = crmHistView(mobile); if (!v.rows.length) return alert('No records to download.');
+        const ti = crmHistFileTitle(mobile);
+        const range = (ti.st.from || ti.st.to) ? ((ti.st.from || '…') + ' to ' + (ti.st.to || '…')) : 'last ' + v.rows.length + ' records';
+        const head = ['Date', 'JC / Invoice', 'Vehicle', 'Amount (Rs)', 'Due (Rs)', 'Mechanic', 'Status'];
+        const body = v.rows.map(r => [hShow(r.ts), r.doc, r.vehicle, Math.round(r.amount), Math.round(r.due), r.mechanic, r.open ? 'Open' : 'Closed']);
+        if (kind === 'xlsx') {
+            const aoa = [['Service History — ' + ti.name + ' (' + ti.who + ')'], ['Range: ' + range + ' | Downloaded by: ' + activeSessionRole.toUpperCase() + ' | ' + new Date().toLocaleString('en-IN')], [], head].concat(body);
+            if (typeof XLSX !== 'undefined') { const wb = XLSX.utils.book_new(); XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(aoa), 'History'); XLSX.writeFile(wb, 'History_' + mobile + '.xlsx'); return; }
+            let csv = 'data:text/csv;charset=utf-8,'; aoa.forEach(r => { csv += r.map(i => '"' + String(i).replace(/"/g, '""') + '"').join(',') + '\r\n'; });
+            const a = document.createElement('a'); a.href = encodeURI(csv); a.download = 'History_' + mobile + '.csv'; document.body.appendChild(a); a.click(); document.body.removeChild(a); return;
+        }
+        const w = window.open('', '_blank'); if (!w) return alert('Please allow pop-ups to download the PDF.');
+        const tot = v.rows.reduce((a, r) => a + r.amount, 0), due = v.rows.reduce((a, r) => a + r.due, 0);
+        w.document.write('<html><head><title>Service History</title><style>body{font-family:Arial,sans-serif;font-size:12px;padding:16px}table{width:100%;border-collapse:collapse}th,td{border:1px solid #999;padding:5px 7px;text-align:left}th{background:#eee}.r{text-align:right}</style></head><body>' +
+            '<h3 style="margin:0">Service History</h3><div>' + hEsc(ti.name) + ' (' + hEsc(ti.who) + ')</div><div>Range: ' + hEsc(range) + ' | By: ' + hEsc(activeSessionRole.toUpperCase()) + ' | ' + hEsc(new Date().toLocaleString('en-IN')) + '</div><br>' +
+            '<table><thead><tr>' + head.map(x => '<th>' + hEsc(x) + '</th>').join('') + '</tr></thead><tbody>' + body.map(r => '<tr>' + r.map((x, i) => '<td' + (i === 3 || i === 4 ? ' class="r"' : '') + '>' + hEsc(x) + '</td>').join('') + '</tr>').join('') + '</tbody></table>' +
+            '<p><b>Total: Rs ' + Math.round(tot) + (due > 0 ? ' | Due: Rs ' + Math.round(due) : '') + '</b></p><script>window.onload=function(){window.print();}<\/script></body></html>');
+        w.document.close();
+    }
 
     let ledgerExportData = [];
     async function loadCrmLedger(mobile) { const st=document.getElementById(`fltSt_${mobile}`).value; const end=document.getElementById(`fltEnd_${mobile}`).value; let events=[]; let wsDebt=0; let grnDebt=0; let mopDebt=0; const[psRes,jsRes,paysRes]=await Promise.all([supabaseClient.from('counter_sales').select('id,created_at,closed_at,total_amount,payment_mode,status,source_role').eq('customer_mobile',mobile).eq('status','Closed').eq('payment_mode','Credit'),supabaseClient.from('job_cards').select('id,created_at,closed_at,total_invoice_value,payment_mode,status,source_role').eq('customer_mobile',mobile).eq('status','Closed').eq('payment_mode','Credit'),supabaseClient.from('credit_payments').select('*').eq('customer_mobile',mobile)]); const ps=psRes.data||[]; const js=jsRes.data||[]; const pays=paysRes.data||[]; ps.forEach(s=>{events.push({date:new Date(s.closed_at||s.created_at),desc:`POS Invoice Ref: POS-${s.id.split('-')[0].toUpperCase()}`,debit:parseFloat(s.total_amount)||0,credit:0,isInvoice:true,type:'POS',id:s.id,source_role:s.source_role});}); js.forEach(j=>{events.push({date:new Date(j.closed_at||j.created_at),desc:`Workshop Job Card Ref: JC-${j.id.split('-')[0].toUpperCase()}`,debit:parseFloat(j.total_invoice_value)||0,credit:0,isInvoice:true,type:'JC',id:j.id,source_role:j.source_role});}); pays.forEach(p=>{const amt=parseFloat(p.amount_paid)||0; if(amt<0&&p.payment_mode==='Opening Balance'){events.push({date:new Date('2000-01-01'),desc:'Opening Balance Debt',debit:Math.abs(amt),credit:0,isInvoice:false,type:'OB',id:p.id});}else if(amt>0){events.push({date:new Date(p.created_at),desc:`Payment via ${p.payment_mode} by ${p.paid_by_role}`,debit:0,credit:amt,id:p.id,isInvoice:false,linked_jc:p.job_card_id,linked_pos:p.sale_id});}}); events.sort((a,b)=>a.date-b.date); let runningBalance=0; let tableHtml=`<div class="table-wrapper"><table><thead><tr><th>Date</th><th>Description</th><th>Debit</th><th>Credit</th><th>Balance Due</th><th class="no-print">Settle</th></tr></thead><tbody>`; ledgerExportData=[['Date','Description','Debit','Credit','Balance Due']]; const invoiceBalances={}; events.filter(e=>e.isInvoice||e.type==='OB').forEach(e=>{invoiceBalances[e.id]=e.debit;}); events.filter(e=>!e.isInvoice&&e.credit>0).forEach(e=>{if(e.linked_jc&&invoiceBalances[e.linked_jc])invoiceBalances[e.linked_jc]-=e.credit;if(e.linked_pos&&invoiceBalances[e.linked_pos])invoiceBalances[e.linked_pos]-=e.credit;}); events.forEach(e=>{runningBalance+=e.debit;runningBalance-=e.credit;const inRange=(!st||e.date>=new Date(st))&&(!end||e.date<=new Date(end+'T23:59:59'));if(inRange){const dateStr=e.date.getFullYear()===2000?'--':e.date.toLocaleDateString('en-IN');let badge='';if(e.type==='JC')badge='<span class="dept-badge dept-ws">WORKSHOP</span>';else if(e.type==='POS'){if(e.source_role==='moped')badge='<span class="dept-badge" style="background:#e0f2fe;color:#0284c7;">MOPED</span>';else badge='<span class="dept-badge dept-pos">GREEN</span>';}const drStr=e.debit>0?`₹${e.debit.toFixed(2)}`:'';const crStr=e.credit>0?`<span style="color:var(--success);font-weight:bold;">₹${e.credit.toFixed(2)}</span>`:'';const balStr=`<strong style="color:var(--danger);">₹${Math.max(0,runningBalance).toFixed(2)}</strong>`;let targetSettleUi='';if((e.isInvoice||e.type==='OB')&&invoiceBalances[e.id]>0){const owe=invoiceBalances[e.id];if(e.type==='JC')wsDebt+=owe;else if(e.type==='POS'&&e.source_role==='moped')mopDebt+=owe;else if(e.type==='POS')grnDebt+=owe;let allowed=false;if(activeSessionRole==='admin')allowed=true;else if(activeSessionRole==='service'&&e.type==='JC')allowed=true;else if(activeSessionRole==='green'&&e.type==='POS'&&(e.source_role==='green'||!e.source_role))allowed=true;else if(activeSessionRole==='moped'&&e.type==='POS'&&e.source_role==='moped')allowed=true;if(allowed){targetSettleUi=`<div style="display:flex;align-items:center;" class="no-print"><input type="number" id="payInp_${e.id}" class="target-pay-input" placeholder="₹${owe.toFixed(0)}"><select id="payMod_${e.id}" style="padding:2px;font-size:0.7rem;margin-left:4px;"><option>Cash</option><option>UPI</option></select><button class="target-pay-btn" onclick="applyTargetPayment('${mobile}','${e.id}','${e.type}',${owe})">PAY</button></div>`;}else{targetSettleUi=`<div style="font-size:0.75rem;color:#94a3b8;font-weight:bold;" class="no-print">🔒 Restricted</div>`;}}tableHtml+=`<tr><td>${dateStr}</td><td>${e.desc} ${badge}</td><td>${drStr}</td><td>${crStr}</td><td>${balStr}</td><td class="no-print">${targetSettleUi}</td></tr>`;ledgerExportData.push([dateStr,e.desc,drStr,crStr,Math.max(0,runningBalance).toFixed(2)]);}}); tableHtml+='</tbody></table></div>'; document.getElementById(`totDue_${mobile}`).innerText=(wsDebt+grnDebt+mopDebt).toFixed(2); document.getElementById(`wsDue_${mobile}`).innerText=wsDebt.toFixed(2); document.getElementById(`grnDue_${mobile}`).innerText=grnDebt.toFixed(2); document.getElementById(`mopDue_${mobile}`).innerText=mopDebt.toFixed(2); document.getElementById(`ledgerHeader_${mobile}`).style.display='block'; document.getElementById(`ledgContent_${mobile}`).innerHTML=tableHtml; }
