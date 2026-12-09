@@ -134,15 +134,21 @@
         </div>
         <div id="crmResults" style="margin-top:20px;"></div>
 
-        <!-- F17: CONVERT WALK-IN -> real mobile (any login) -->
+        <!-- F17-B / F20: LINK a customer without a mobile number to a real mobile number (any login) -->
         <div id="convertWalkinBox" style="margin-top:24px; border:1px solid #fcd34d; background:#fffbeb; border-radius:8px; padding:16px;">
-            <div style="font-weight:800;color:#92400e;margin-bottom:6px;">🚶➡️📱 Convert walk-in to a real mobile number</div>
-            <div style="font-size:.78rem;color:#92400e;margin-bottom:12px;">Moves ALL records of the walk-in (vehicles, job cards, POS sales, loyalty points, AMC) to the mobile number. If that mobile already exists, the records are merged into that customer. Every conversion is logged.</div>
+            <div style="font-weight:800;color:#92400e;margin-bottom:6px;">🔗 Link a walk-in / old no-name customer to a mobile number</div>
+            <div style="font-size:.78rem;color:#92400e;margin-bottom:12px;">
+                <b>Walk-in:</b> ALL its records (vehicles, job cards, POS sales, loyalty points, AMC) move to the mobile number; if that mobile already exists they are merged into that customer.<br>
+                <b>Old no-name record:</b> only the ONE vehicle you pick (and its job cards) moves.<br>
+                The name you type is kept as "also known as", the old walk-in number still finds the customer, and every link is logged. Admin can undo a link.
+            </div>
             <div class="inputs-grid">
-                <div class="field-group"><label>Walk-in number (e.g. 2612001) or vehicle number</label><input type="text" id="cwSearch" placeholder="2612001 or MP48AB4848"></div>
-                <button class="btn-action" style="background:#f59e0b;" onclick="cwFind()">FIND WALK-IN</button>
+                <div class="field-group"><label>Walk-in number (e.g. 2612001), vehicle number, or JC number</label><input type="text" id="cwSearch" placeholder="2612001, MP48AB4848 or JC-2026120608" onkeydown="if(event.key==='Enter')cwFind()"></div>
+                <button class="btn-action" style="background:#f59e0b;" onclick="cwFind()">FIND</button>
             </div>
             <div id="cwResult" style="margin-top:12px;"></div>
+            <div style="margin-top:18px;font-weight:800;color:#92400e;font-size:.85rem;">Recent links</div>
+            <div id="cwLinks" style="margin-top:6px;font-size:.8rem;color:#64748b;">Loading…</div>
         </div>
     </div>
 </div>
@@ -322,6 +328,10 @@
         if (['admin', 'service'].includes(activeSessionRole)) document.getElementById('cardApprovals').style.display = 'flex';
         if (activeSessionRole === 'admin') document.getElementById('cardRefunds').style.display = 'flex';
         loadDailyCollection();
+        cwLoadLinks();
+        // F17-B: ?link=<walk-in no. / vehicle no. / JC no.> opens the link tool, already searched
+        const linkQ = new URLSearchParams(window.location.search).get('link');
+        if (linkQ) { openWorkspaceTarget('wsCustomers'); document.getElementById('cwSearch').value = linkQ; cwFind(); document.getElementById('convertWalkinBox').scrollIntoView({ block: 'start' }); }
         // Handle ?crm= URL param
         const crmMobile = new URLSearchParams(window.location.search).get('crm');
         if (crmMobile && crmMobile.length >= 10) {
@@ -352,43 +362,119 @@
     }
 
 
-    /* ── PHASE 17 / F17: CONVERT WALK-IN ─────────────────────────────────── */
+    /* ── PHASE 17 / F17-B + F20: LINK a walk-in / old no-name vehicle to a mobile number ─────────── */
     let _cwRows = [];
+    function cwEsc(t) { return String(t == null ? '' : t).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+    function cwPrefill(q) {
+        openWorkspaceTarget('wsCustomers');
+        document.getElementById('cwSearch').value = q;
+        document.getElementById('convertWalkinBox').scrollIntoView({ behavior: 'smooth', block: 'start' });
+        cwFind();
+    }
     async function cwFind() {
         const q = document.getElementById('cwSearch').value.trim();
         const box = document.getElementById('cwResult');
-        if (!q) return box.innerHTML = '<span style="color:#b91c1c;">Type a walk-in number or vehicle number.</span>';
+        if (!q) return box.innerHTML = '<span style="color:#b91c1c;">Type a walk-in number, vehicle number or JC number.</span>';
         box.innerHTML = 'Searching…';
         let rows = [];
-        try { rows = await Walkin.search(supabaseClient, q); } catch (e) { return box.innerHTML = '<span style="color:#b91c1c;">Search failed: ' + cwEsc(e.message) + '</span>'; }
-        _cwRows = rows.filter(r => r.kind === 'walkin');
-        if (!_cwRows.length) return box.innerHTML = '<span style="color:#64748b;">No walk-in customer found for that search.</span>';
-        box.innerHTML = _cwRows.map((r, i) => {
+        try {
+            const jcq = q.replace(/\s/g, '').toUpperCase();
+            if (/^JC-?\d{6,}$/.test(jcq)) {
+                const jn = jcq.startsWith('JC-') ? jcq : 'JC-' + jcq.slice(2);
+                const { data } = await supabaseClient.from('job_cards').select('customer_mobile, vehicles(id,reg_number,brand,make_model,color)').ilike('jc_number', jn).limit(5);
+                for (const j of (data || [])) {
+                    if (!j.vehicles) continue;
+                    const m = j.customer_mobile;
+                    const kind = Walkin.isWalkinId(m) ? 'walkin' : (Walkin.isOldWalkin(m) ? 'old' : 'registered');
+                    let cust = { mobile_number: m, name: '', address: '' };
+                    if (kind === 'walkin') { const { data: cd } = await supabaseClient.from('customers').select('mobile_number,name,address').eq('mobile_number', m).maybeSingle(); if (cd) cust = cd; }
+                    rows.push({ vehicle: j.vehicles, customer: cust, kind: kind });
+                }
+            } else {
+                rows = await Walkin.search(supabaseClient, q);
+            }
+        } catch (e) { return box.innerHTML = '<span style="color:#b91c1c;">Search failed: ' + cwEsc(e.message) + '</span>'; }
+        /* one card per walk-in (all its vehicles listed), one card per old-pool vehicle */
+        const seen = {}, cards = [];
+        rows.filter(r => r.kind === 'walkin' || r.kind === 'old').forEach(r => {
+            if (r.kind === 'walkin') {
+                const k = r.customer.mobile_number;
+                if (seen[k]) { if (r.vehicle) seen[k].vehicles.push(r.vehicle); return; }
+                seen[k] = { kind: 'walkin', customer: r.customer, vehicles: r.vehicle ? [r.vehicle] : [] }; cards.push(seen[k]);
+            } else if (r.vehicle) { cards.push({ kind: 'old', customer: r.customer, vehicle: r.vehicle, last: r.last }); }
+        });
+        _cwRows = cards;
+        if (!cards.length) return box.innerHTML = '<span style="color:#64748b;">No walk-in or old no-name record found for that search. (Registered customers already have a mobile number.)</span>';
+        box.innerHTML = cards.map((r, i) => {
+            const inputs = '<div style="display:flex;gap:8px;margin-top:8px;flex-wrap:wrap;align-items:flex-end;">' +
+                '<div><label style="font-size:.68rem;font-weight:700;color:#64748b;display:block;">CUSTOMER NAME (as the customer tells you)</label><input type="text" id="cwName_' + i + '" value="' + cwEsc(r.kind === 'walkin' ? (r.customer.name || '') : '') + '" oninput="this.value=this.value.toUpperCase()" style="min-width:210px;"></div>' +
+                '<div><label style="font-size:.68rem;font-weight:700;color:#64748b;display:block;">MOBILE NUMBER</label><input type="tel" id="cwMob_' + i + '" maxlength="10" placeholder="10-digit mobile" style="max-width:170px;"></div>' +
+                '<button class="btn-action" style="background:var(--success);" onclick="cwLink(' + i + ')">' + (r.kind === 'walkin' ? 'LINK WALK-IN' : 'LINK THIS VEHICLE') + '</button></div>';
+            if (r.kind === 'walkin') {
+                return '<div style="background:#fff;border:1px solid #e2e8f0;border-radius:6px;padding:10px;margin-bottom:8px;"><strong>' + cwEsc(Walkin.customerLabel(r.customer)) + '</strong> <span style="background:#fef3c7;color:#92400e;padding:1px 6px;border-radius:4px;font-size:.68rem;font-weight:700;">WALK-IN</span>' +
+                    (r.vehicles.length ? '<br><span style="font-size:.82rem;color:#475569;">' + r.vehicles.map(v => cwEsc(v.reg_number) + ' — ' + cwEsc((v.brand || '') + ' ' + (v.make_model || ''))).join(' | ') + '</span>' : '') + inputs + '</div>';
+            }
             const v = r.vehicle;
-            return '<div style="background:#fff;border:1px solid #e2e8f0;border-radius:6px;padding:10px;margin-bottom:8px;">' +
-                '<strong>' + cwEsc(Walkin.customerLabel(r.customer)) + '</strong>' + (v ? '<br><span style="font-size:.82rem;color:#475569;">' + cwEsc(v.reg_number) + ' — ' + cwEsc((v.brand||'') + ' ' + (v.make_model||'')) + '</span>' : '') +
-                '<div style="display:flex;gap:8px;margin-top:8px;flex-wrap:wrap;"><input type="tel" id="cwMob_' + i + '" maxlength="10" placeholder="10-digit mobile" style="max-width:200px;">' +
-                '<button class="btn-action" style="background:var(--success);" onclick="cwConvert(' + i + ')">CONVERT</button></div></div>';
+            const lastTxt = r.last ? 'Last bill ₹' + Math.round(r.last.total_invoice_value || 0) + ' on ' + new Date(r.last.closed_at || r.last.created_at).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: '2-digit' }) : '';
+            return '<div style="background:#fff;border:1px solid #e2e8f0;border-radius:6px;padding:10px;margin-bottom:8px;"><strong>' + cwEsc(v.reg_number) + ' — ' + cwEsc((v.brand || '') + ' ' + (v.make_model || '')) + '</strong> <span style="background:#e2e8f0;color:#475569;padding:1px 6px;border-radius:4px;font-size:.68rem;font-weight:700;">OLD NO-NAME RECORD</span>' +
+                '<br><span style="font-size:.78rem;color:#64748b;">Only this vehicle and its job cards will move. ' + cwEsc(lastTxt) + '</span>' + inputs + '</div>';
         }).join('');
     }
-    function cwEsc(t) { return String(t == null ? '' : t).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
-    async function cwConvert(i) {
+    async function cwLink(i) {
         const r = _cwRows[i]; if (!r) return;
         const m = (document.getElementById('cwMob_' + i).value || '').trim();
+        const nm = (document.getElementById('cwName_' + i).value || '').trim().toUpperCase();
+        if (!nm) return alert('Please type the customer\'s name.');
         if (!/^\d{10}$/.test(m) || m === '0000000000') return alert('Please enter a valid 10-digit mobile number.');
-        const wi = r.customer.mobile_number;
         const { data: ex } = await supabaseClient.from('customers').select('name').eq('mobile_number', m).maybeSingle();
-        const msg = ex
-            ? 'Mobile ' + m + ' already belongs to ' + ex.name + '.\n\nAll records of ' + Walkin.customerLabel(r.customer) + ' will be MERGED into ' + ex.name + '.\nThis cannot be split again.\n\nContinue?'
-            : 'Move ALL records of ' + Walkin.customerLabel(r.customer) + ' to mobile ' + m + '?\nThis cannot be split again.\n\nContinue?';
-        if (!confirm(msg)) return;
+        let msg;
+        if (r.kind === 'walkin') {
+            const lbl = Walkin.customerLabel(r.customer);
+            msg = ex ? 'Mobile ' + m + ' already belongs to ' + ex.name + '.\n\nAll records of ' + lbl + ' will be MERGED into ' + ex.name + '.' + (nm !== String(ex.name || '').toUpperCase() ? '\nThe name "' + nm + '" will be kept as "also known as".' : '')
+                     : 'Move ALL records of ' + lbl + ' to mobile ' + m + ' (name ' + nm + ')?';
+        } else {
+            const { count } = await supabaseClient.from('job_cards').select('id', { count: 'exact', head: true }).eq('vehicle_id', r.vehicle.id).eq('customer_mobile', '0000000000');
+            msg = 'Link vehicle ' + r.vehicle.reg_number + ' and its ' + (count || 0) + ' job card(s) to mobile ' + m + '?\n' + (ex ? 'This mobile already belongs to ' + ex.name + (nm !== String(ex.name || '').toUpperCase() ? '; "' + nm + '" will be kept as "also known as".' : '.') : 'A NEW customer "' + nm + '" will be created.') + '\nOther old no-name vehicles are NOT touched.';
+        }
+        if (!confirm(msg + '\n\nAdmin can undo this later. Continue?')) return;
         try {
-            const res = await Walkin.convertWalkin(supabaseClient, wi, m, activeSessionRole);
-            const mv = res.rows_moved || {};
-            alert('✅ Converted.\nVehicles moved: ' + (mv.vehicles||0) + '\nJob cards moved: ' + (mv.job_cards||0) + '\nPOS sales moved: ' + (mv.counter_sales||0));
+            let res;
+            if (r.kind === 'walkin') res = await Walkin.linkWalkin(supabaseClient, r.customer.mobile_number, m, nm, activeSessionRole);
+            else res = await Walkin.linkOldVehicle(supabaseClient, r.vehicle.id, m, nm, activeSessionRole);
+            let note = '';
+            if (res.duplicate_plate_at_target) note = '\n\n⚠️ This customer already has a vehicle with the same number saved. Both are kept — check the profile.';
+            if (res.undoable === false) note += '\n\nNote: loyalty points / AMC / credit records moved, so this link cannot be undone automatically.';
+            alert('✅ Linked.' + note);
             document.getElementById('cwResult').innerHTML = '<span style="color:#15803d;font-weight:700;">Done — customer is now ' + cwEsc(m) + '.</span>';
-            document.getElementById('crmSearch').value = m; searchCRM();
-        } catch (e) { alert('Could not convert: ' + e.message + '\n\nNothing was changed.'); }
+            document.getElementById('crmSearch').value = m; searchCRM(); cwLoadLinks();
+        } catch (e) { alert('Could not link: ' + e.message + '\n\nNothing was changed.'); }
+    }
+    async function cwLoadLinks() {
+        const box = document.getElementById('cwLinks'); if (!box) return;
+        const { data: links, error } = await supabaseClient.from('customer_links').select('*').order('linked_at', { ascending: false }).limit(15);
+        if (error) return box.innerHTML = 'Links log not available yet (run the link SQL file once).';
+        if (!links || !links.length) return box.innerHTML = 'No links yet.';
+        const vids = links.filter(l => l.vehicle_id).map(l => l.vehicle_id);
+        const regs = {};
+        if (vids.length) { const { data: vs } = await supabaseClient.from('vehicles').select('id,reg_number').in('id', vids); (vs || []).forEach(v => { regs[String(v.id)] = v.reg_number; }); }
+        box.innerHTML = '<div style="overflow-x:auto;"><table class="data-table" style="width:100%;font-size:.78rem;"><thead><tr><th>When</th><th>What</th><th>Linked to</th><th>Name typed</th><th>By</th><th></th></tr></thead><tbody>' + links.map(l => {
+            const what = l.kind === 'walkin' ? 'Walk-in ' + cwEsc(Walkin.walkinShort(l.from_id)) : 'Vehicle ' + cwEsc(regs[l.vehicle_id] || '') + ' (old record)';
+            let st;
+            if (l.undone_at) st = '<span style="color:#64748b;">UNDONE ' + cwEsc(new Date(l.undone_at).toLocaleDateString('en-IN')) + '</span>';
+            else if (!l.undoable) st = '<span style="color:#94a3b8;">cannot undo</span>';
+            else if (activeSessionRole === 'admin') st = '<button onclick="cwUndo(\'' + l.id + '\')" style="background:#fee2e2;color:#b91c1c;border:1px solid #fca5a5;border-radius:4px;padding:2px 8px;font-size:.72rem;font-weight:700;cursor:pointer;">UNDO</button>';
+            else st = '';
+            return '<tr><td style="white-space:nowrap;">' + cwEsc(new Date(l.linked_at).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: '2-digit' })) + '</td><td>' + what + '</td><td>' + cwEsc(l.to_mobile) + '</td><td>' + cwEsc(l.typed_name || '') + '</td><td>' + cwEsc(l.linked_by || '') + '</td><td>' + st + '</td></tr>';
+        }).join('') + '</tbody></table></div>';
+    }
+    async function cwUndo(id) {
+        if (activeSessionRole !== 'admin') return alert('Only Admin can undo a link.');
+        if (!confirm('Undo this link?\nThe records move back to where they were, and the aliases made by this link are switched off.\n\nContinue?')) return;
+        try {
+            const res = await Walkin.unlinkCustomer(supabaseClient, id, activeSessionRole);
+            alert('✅ Undone.\nVehicles moved back: ' + (res.vehicles_back || 0) + '\nJob cards moved back: ' + (res.job_cards_back || 0) + '\nPOS sales moved back: ' + (res.pos_sales_back || 0));
+            cwLoadLinks(); searchCRM();
+        } catch (e) { alert('Could not undo: ' + e.message + '\n\nNothing was changed.'); }
     }
 
     // ── CRM (fully preserved from original, unchanged) ──────────────────────
@@ -406,6 +492,11 @@
             (pv || []).forEach(v => { if (!v.customer_mobile) return; if (!extraMobiles.includes(v.customer_mobile)) extraMobiles.push(v.customer_mobile); (crmVehFilter[v.customer_mobile] = crmVehFilter[v.customer_mobile] || []).push(v.id); });
         }
         const safeQ = query.replace(/[,()%*]/g, ' ');
+        try {
+            const { data: al } = await supabaseClient.from('customer_aliases').select('real_mobile').eq('active', true)
+                .or('alias_value.ilike.%' + safeQ + '%' + (wid ? ',alias_value.eq.' + wid : '')).limit(20);
+            (al || []).forEach(a => { if (!extraMobiles.includes(a.real_mobile)) extraMobiles.push(a.real_mobile); });
+        } catch (e) { /* alias table not created yet - ignore */ }
         let orExpr = `mobile_number.ilike.%${safeQ}%,name.ilike.%${safeQ}%`;
         if (extraMobiles.length) orExpr += `,mobile_number.in.(${extraMobiles.join(',')})`;
         const { data: custs0, error } = await supabaseClient.from('customers').select('*, vehicles(*)').or(orExpr).limit(8);
@@ -420,14 +511,27 @@
             (c.vehicles || []).forEach(v => {
                 vHtml += `<div style="border:1px solid #e2e8f0; border-radius:6px; padding:10px; margin-bottom:8px; background:#f8fafc;"><div style="display:flex; justify-content:space-between; margin-bottom:8px;"><strong style="color:var(--primary);">🏍️ ${v.reg_number} (${v.make_model})</strong><button onclick="unmapVehicle('${v.id}')" style="background:none; border:none; color:var(--danger); cursor:pointer; font-weight:bold;">[UNMAP]</button></div><div style="display:grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap:8px;"><input type="text" id="vehReg_${v.id}" value="${v.reg_number}" style="padding:6px; font-size:0.8rem;" oninput="this.value=this.value.toUpperCase()"><input type="text" id="vehMod_${v.id}" value="${v.make_model||''}" style="padding:6px; font-size:0.8rem;" oninput="this.value=this.value.toUpperCase()"><input type="text" id="vehCol_${v.id}" value="${v.color||''}" placeholder="Color" style="padding:6px; font-size:0.8rem;" oninput="this.value=this.value.toUpperCase()"><input type="text" id="vehChs_${v.id}" value="${v.chassis_number||''}" placeholder="Chassis" style="padding:6px; font-size:0.8rem;" oninput="this.value=this.value.toUpperCase()"><input type="text" id="vehEng_${v.id}" value="${v.engine_number||''}" placeholder="Engine" style="padding:6px; font-size:0.8rem;" oninput="this.value=this.value.toUpperCase()"><input type="number" id="vehOdo_${v.id}" value="${v.odometer||''}" placeholder="Odometer" style="padding:6px; font-size:0.8rem;"></div><button onclick="updateVehicleDetails('${v.id}')" style="margin-top:8px; background:var(--info); color:white; border:none; padding:4px 10px; border-radius:4px; font-size:0.75rem; cursor:pointer;">SAVE VEHICLE</button></div>`;
             });
+            if (c.mobile_number === '0000000000') {   /* old shared pool: link ONE vehicle at a time */
+                vHtml = (c.vehicles || []).map(v => `<div style="background:#fffbeb;border:1px solid #fcd34d;border-radius:6px;padding:8px 10px;margin-bottom:8px;display:flex;justify-content:space-between;gap:8px;align-items:center;flex-wrap:wrap;"><span style="font-size:.82rem;color:#92400e;">Old no-name record: <b>${v.reg_number}</b></span><button onclick="cwPrefill('${v.reg_number}')" style="background:#f59e0b;color:#fff;border:none;border-radius:4px;padding:5px 10px;font-weight:700;font-size:.75rem;cursor:pointer;">🔗 LINK THIS VEHICLE TO A CUSTOMER</button></div>`).join('') + vHtml;
+            }
             if (!vHtml) vHtml = '<p style="margin:0; color:#64748b; font-size:0.8rem;">No vehicles linked.</p>';
-            html += `<div style="border:1px solid var(--info); border-radius:8px; margin-bottom:20px; background:white; overflow:hidden;"><div class="crm-tab-bar" style="background:#f0f9ff; padding:10px 10px 0 10px; margin-bottom:0; justify-content:space-between; align-items:center;"><div style="display:flex;"><button class="crm-tab-btn active" onclick="switchCrmTab('${c.mobile_number}', 'prof', event)">👤 Profile & Vehicles</button><button class="crm-tab-btn" onclick="switchCrmTab('${c.mobile_number}', 'ledg', event); loadCrmLedger('${c.mobile_number}')">📋 Billing Ledger</button><button class="crm-tab-btn" id="histTabBtn_${c.mobile_number}" onclick="switchCrmTab('${c.mobile_number}', 'hist', event); loadCrmHistory('${c.mobile_number}')">🧾 Service History</button></div><span id="creditBal_${c.mobile_number}" style="font-size:0.8rem; font-weight:bold; color:#b91c1c; background:#fee2e2; padding:4px 10px; border-radius:6px; border:1px solid #fca5a5; margin-right:8px;">Credit Balance: ₹…</span></div><div id="crm_prof_${c.mobile_number}" class="crm-tab-content active" style="padding:16px;"><div style="display:flex; gap:16px; margin-bottom:16px; flex-wrap:wrap;"><div style="flex:1; min-width:120px;"><label>Mobile Number</label><input type="text" value="${c.mobile_number}" readonly style="background:#f1f5f9; width:100%;"></div><div style="flex:2; min-width:200px;"><label>Full Name</label><input type="text" id="updName_${c.mobile_number}" value="${c.name}" oninput="this.value=this.value.toUpperCase()" style="width:100%;"></div><div style="flex:1; min-width:120px;"><label>Tier</label><select id="updCat_${c.mobile_number}" style="width:100%;"><option value="Regular" ${c.category==='Regular'?'selected':''}>Regular Tier</option><option value="Silver" ${c.category==='Silver'?'selected':''}>Silver Tier</option><option value="Gold" ${c.category==='Gold'?'selected':''}>Gold Tier</option></select></div></div><div style="display:flex; gap:16px; margin-bottom:16px; flex-wrap:wrap;"><div style="flex:3; min-width:250px;"><label>Address</label><input type="text" id="updAddr_${c.mobile_number}" value="${c.address||''}" style="width:100%;"></div><div style="flex:1; display:flex; align-items:flex-end; min-width:150px;"><button class="btn-action" onclick="updateCustomer('${c.mobile_number}')">SAVE PROFILE</button></div></div><h4 style="margin:0 0 8px 0; color:var(--primary);">Mapped Vehicles</h4>${vHtml}</div><div id="crm_hist_${c.mobile_number}" class="crm-tab-content" style="padding:16px;"><div id="hist_body_${c.mobile_number}" style="color:#64748b;">Open this tab to load the history.</div></div><div id="crm_ledg_${c.mobile_number}" class="crm-tab-content" style="padding:16px;"><div style="background:#fef3c7; padding:12px; border-radius:6px; border:1px solid #fde68a; margin-bottom:12px; display:flex; gap:12px; align-items:flex-end; flex-wrap:wrap;"><div style="flex:1; min-width:150px;"><label>Opening Balance Debt (₹)</label><input type="number" id="ob_${c.mobile_number}" placeholder="Amount" style="width:100%; padding:10px; border:1px solid var(--border); border-radius:6px;"></div><button class="btn-action" style="background:#d97706; width:auto;" onclick="setOpeningBalance('${c.mobile_number}', '${c.name.replace(/'/g,"\\'")}')">SET OPENING BALANCE</button></div><div id="ledgerHeader_${c.mobile_number}" style="background:#f8fafc; border:1px solid var(--border); padding:12px; border-radius:6px; margin-bottom:16px; display:none;"><h4 style="margin:0 0 8px 0; color:#b45309;">DEBT RECOVERY SNAPSHOT</h4><div style="display:grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap:10px; font-weight:bold; font-size:0.9rem;"><div style="color:var(--danger);">Total Due: <br>₹<span id="totDue_${c.mobile_number}">0</span></div><div style="color:var(--service);">Workshop: <br>₹<span id="wsDue_${c.mobile_number}">0</span></div><div style="color:var(--success);">Green: <br>₹<span id="grnDue_${c.mobile_number}">0</span></div><div style="color:var(--moped);">Moped: <br>₹<span id="mopDue_${c.mobile_number}">0</span></div></div></div><div class="no-print" style="display:flex; gap:10px; margin-bottom:16px; background:#f8fafc; padding:10px; border-radius:6px; flex-wrap:wrap;"><input type="date" id="fltSt_${c.mobile_number}"><input type="date" id="fltEnd_${c.mobile_number}"><button class="btn-action" style="padding:8px 16px; width:auto;" onclick="loadCrmLedger('${c.mobile_number}')">RUN LEDGER</button><button class="btn-action" style="background:#15803d; padding:8px 16px; width:auto; margin-left:auto;" onclick="exportLedgerCsv('${c.mobile_number}')">📊 Excel</button><button class="btn-action" style="background:var(--primary); padding:8px 16px; width:auto;" onclick="window.print()">🖨️ PDF</button></div><div id="printableLedgerArea"><div id="ledgContent_${c.mobile_number}">Select date range and click RUN LEDGER...</div></div></div></div>`;
+            html += `<div style="border:1px solid var(--info); border-radius:8px; margin-bottom:20px; background:white; overflow:hidden;"><div class="crm-tab-bar" style="background:#f0f9ff; padding:10px 10px 0 10px; margin-bottom:0; justify-content:space-between; align-items:center;"><div style="display:flex;"><button class="crm-tab-btn active" onclick="switchCrmTab('${c.mobile_number}', 'prof', event)">👤 Profile & Vehicles</button><button class="crm-tab-btn" onclick="switchCrmTab('${c.mobile_number}', 'ledg', event); loadCrmLedger('${c.mobile_number}')">📋 Billing Ledger</button><button class="crm-tab-btn" id="histTabBtn_${c.mobile_number}" onclick="switchCrmTab('${c.mobile_number}', 'hist', event); loadCrmHistory('${c.mobile_number}')">🧾 Service History</button></div><span id="creditBal_${c.mobile_number}" style="font-size:0.8rem; font-weight:bold; color:#b91c1c; background:#fee2e2; padding:4px 10px; border-radius:6px; border:1px solid #fca5a5; margin-right:8px;">Credit Balance: ₹…</span></div><div id="crm_prof_${c.mobile_number}" class="crm-tab-content active" style="padding:16px;"><div id="alias_${c.mobile_number}" style="margin-bottom:10px;"></div><div style="display:flex; gap:16px; margin-bottom:16px; flex-wrap:wrap;"><div style="flex:1; min-width:120px;"><label>Mobile Number</label><input type="text" value="${c.mobile_number}" readonly style="background:#f1f5f9; width:100%;"></div><div style="flex:2; min-width:200px;"><label>Full Name</label><input type="text" id="updName_${c.mobile_number}" value="${c.name}" oninput="this.value=this.value.toUpperCase()" style="width:100%;"></div><div style="flex:1; min-width:120px;"><label>Tier</label><select id="updCat_${c.mobile_number}" style="width:100%;"><option value="Regular" ${c.category==='Regular'?'selected':''}>Regular Tier</option><option value="Silver" ${c.category==='Silver'?'selected':''}>Silver Tier</option><option value="Gold" ${c.category==='Gold'?'selected':''}>Gold Tier</option></select></div></div><div style="display:flex; gap:16px; margin-bottom:16px; flex-wrap:wrap;"><div style="flex:3; min-width:250px;"><label>Address</label><input type="text" id="updAddr_${c.mobile_number}" value="${c.address||''}" style="width:100%;"></div><div style="flex:1; display:flex; align-items:flex-end; min-width:150px;"><button class="btn-action" onclick="updateCustomer('${c.mobile_number}')">SAVE PROFILE</button></div></div><h4 style="margin:0 0 8px 0; color:var(--primary);">Mapped Vehicles</h4>${vHtml}</div><div id="crm_hist_${c.mobile_number}" class="crm-tab-content" style="padding:16px;"><div id="hist_body_${c.mobile_number}" style="color:#64748b;">Open this tab to load the history.</div></div><div id="crm_ledg_${c.mobile_number}" class="crm-tab-content" style="padding:16px;"><div style="background:#fef3c7; padding:12px; border-radius:6px; border:1px solid #fde68a; margin-bottom:12px; display:flex; gap:12px; align-items:flex-end; flex-wrap:wrap;"><div style="flex:1; min-width:150px;"><label>Opening Balance Debt (₹)</label><input type="number" id="ob_${c.mobile_number}" placeholder="Amount" style="width:100%; padding:10px; border:1px solid var(--border); border-radius:6px;"></div><button class="btn-action" style="background:#d97706; width:auto;" onclick="setOpeningBalance('${c.mobile_number}', '${c.name.replace(/'/g,"\\'")}')">SET OPENING BALANCE</button></div><div id="ledgerHeader_${c.mobile_number}" style="background:#f8fafc; border:1px solid var(--border); padding:12px; border-radius:6px; margin-bottom:16px; display:none;"><h4 style="margin:0 0 8px 0; color:#b45309;">DEBT RECOVERY SNAPSHOT</h4><div style="display:grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap:10px; font-weight:bold; font-size:0.9rem;"><div style="color:var(--danger);">Total Due: <br>₹<span id="totDue_${c.mobile_number}">0</span></div><div style="color:var(--service);">Workshop: <br>₹<span id="wsDue_${c.mobile_number}">0</span></div><div style="color:var(--success);">Green: <br>₹<span id="grnDue_${c.mobile_number}">0</span></div><div style="color:var(--moped);">Moped: <br>₹<span id="mopDue_${c.mobile_number}">0</span></div></div></div><div class="no-print" style="display:flex; gap:10px; margin-bottom:16px; background:#f8fafc; padding:10px; border-radius:6px; flex-wrap:wrap;"><input type="date" id="fltSt_${c.mobile_number}"><input type="date" id="fltEnd_${c.mobile_number}"><button class="btn-action" style="padding:8px 16px; width:auto;" onclick="loadCrmLedger('${c.mobile_number}')">RUN LEDGER</button><button class="btn-action" style="background:#15803d; padding:8px 16px; width:auto; margin-left:auto;" onclick="exportLedgerCsv('${c.mobile_number}')">📊 Excel</button><button class="btn-action" style="background:var(--primary); padding:8px 16px; width:auto;" onclick="window.print()">🖨️ PDF</button></div><div id="printableLedgerArea"><div id="ledgContent_${c.mobile_number}">Select date range and click RUN LEDGER...</div></div></div></div>`;
         }
         resBox.innerHTML = html;
-        for (const c of custs) { computeAndShowCreditBalance(c.mobile_number); }
+        for (const c of custs) { computeAndShowCreditBalance(c.mobile_number); showAliasChips(c.mobile_number); }
         setTimeout(async () => { const nameEl = document.getElementById('updName_' + custs[0]?.mobile_number); if (nameEl && nameEl.parentElement) { await checkCustomerSilence(custs[0].mobile_number, nameEl.parentElement); } }, 100);
     }
 
+    /* F17-B: "also known as" names and old walk-in numbers of a customer */
+    async function showAliasChips(mobile) {
+        const el = document.getElementById('alias_' + mobile); if (!el) return;
+        try {
+            const { data } = await supabaseClient.from('customer_aliases').select('alias_kind,alias_value').eq('real_mobile', mobile).eq('active', true);
+            if (!data || !data.length) return;
+            const chip = t => '<span style="display:inline-block;background:#fef3c7;color:#92400e;border:1px solid #fde68a;border-radius:12px;padding:2px 10px;margin:0 6px 4px 0;font-size:.75rem;font-weight:700;">' + hEsc(t) + '</span>';
+            el.innerHTML = data.map(a => a.alias_kind === 'walkin_id' ? chip('Old walk-in no. ' + Walkin.walkinShort(a.alias_value)) : chip('Also known as: ' + a.alias_value)).join('');
+        } catch (e) { /* alias table not created yet */ }
+    }
     function switchCrmTab(mobile, tab, evt) { const container = document.getElementById(`crm_prof_${mobile}`).parentElement; container.querySelectorAll('.crm-tab-btn').forEach(b => b.classList.remove('active')); if (evt?.target) evt.target.classList.add('active'); container.querySelectorAll('.crm-tab-content').forEach(c => c.classList.remove('active')); document.getElementById(`crm_${tab}_${mobile}`).classList.add('active'); }
 
     async function computeAndShowCreditBalance(mobile) { const [{ data: jc }, { data: pos }, { data: pays }] = await Promise.all([supabaseClient.from('job_cards').select('id,total_invoice_value').eq('customer_mobile',mobile).eq('payment_mode','Credit').eq('status','Closed'),supabaseClient.from('counter_sales').select('id,total_amount').eq('customer_mobile',mobile).eq('payment_mode','Credit').eq('status','Closed'),supabaseClient.from('credit_payments').select('amount_paid,sale_id,job_card_id').eq('customer_mobile',mobile)]); let totalOut=0; (jc||[]).forEach(j=>{const paid=(pays||[]).filter(p=>p.job_card_id===j.id).reduce((s,p)=>s+(parseFloat(p.amount_paid)||0),0);const out=(parseFloat(j.total_invoice_value)||0)-paid;if(out>0)totalOut+=out;}); (pos||[]).forEach(s=>{const paid=(pays||[]).filter(p=>p.sale_id===s.id).reduce((sm,p)=>sm+(parseFloat(p.amount_paid)||0),0);const out=(parseFloat(s.total_amount)||0)-paid;if(out>0)totalOut+=out;}); const obPays=(pays||[]).filter(p=>!p.sale_id&&!p.job_card_id); let obDebt=0; obPays.forEach(p=>{if(parseFloat(p.amount_paid)<0)obDebt+=Math.abs(parseFloat(p.amount_paid));else obDebt-=parseFloat(p.amount_paid)||0;}); if(obDebt>0)totalOut+=obDebt; const el=document.getElementById(`creditBal_${mobile}`); if(el){el.innerText=`Credit Balance: ₹${totalOut.toFixed(2)}`;el.style.background=totalOut>0?'#fee2e2':'#dcfce7';el.style.color=totalOut>0?'#b91c1c':'#15803d';el.style.borderColor=totalOut>0?'#fca5a5':'#bbf7d0';} }
