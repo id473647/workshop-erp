@@ -69,6 +69,27 @@
     if (r.error) throw new Error(r.error.message);
     return r.data;
   }
+  /* F17-B: linking helpers. A walk-in ID that was linked later still resolves to the real mobile (customer_aliases),
+     so a page that was open during the link keeps working and silently uses the real number. */
+  async function resolveMobile(sb, id) {
+    if (!isWalkinId(id)) return id;
+    try { var r = await sb.rpc('resolve_mobile', { p_id: id }); if (r.error || !r.data) return id; return r.data; } catch (e) { return id; }
+  }
+  async function linkWalkin(sb, walkinId, mobile, name, by) {
+    var r = await sb.rpc('link_walkin', { p_walkin: walkinId, p_mobile: mobile, p_name: name || '', p_by: by || 'unknown' });
+    if (r.error) throw new Error(r.error.message);
+    return r.data;
+  }
+  async function linkOldVehicle(sb, vehicleId, mobile, name, by) {
+    var r = await sb.rpc('link_old_vehicle', { p_vehicle: String(vehicleId), p_mobile: mobile, p_name: name || '', p_by: by || 'unknown' });
+    if (r.error) throw new Error(r.error.message);
+    return r.data;
+  }
+  async function unlinkCustomer(sb, linkId, by) {
+    var r = await sb.rpc('unlink_customer', { p_link: linkId, p_by: by || 'unknown' });
+    if (r.error) throw new Error(r.error.message);
+    return r.data;
+  }
   /* Search by vehicle number (full or part) or by the 7/8-digit walk-in number.
      Returns rows: { vehicle, customer, kind }  kind = walkin | old | registered */
   async function walkinSearch(sb, q) {
@@ -80,10 +101,15 @@
     function kindOf(m) { return isWalkinId(m) ? 'walkin' : (isOldWalkin(m) ? 'old' : 'registered'); }
     if (wid) {
       var c = await sb.from('customers').select('mobile_number,name,address,vehicles(id,reg_number,brand,make_model,color)').eq('mobile_number', wid).maybeSingle();
+      if (!c.data) {   /* linked later? follow the walk-in number to the real customer */
+        var real = await resolveMobile(sb, wid);
+        if (real && real !== wid) c = await sb.from('customers').select('mobile_number,name,address,vehicles(id,reg_number,brand,make_model,color)').eq('mobile_number', real).maybeSingle();
+      }
       if (c.data) {
         var vs = c.data.vehicles || [];
-        if (!vs.length) out.push({ vehicle: null, customer: c.data, kind: 'walkin' });
-        vs.forEach(function (v) { out.push({ vehicle: v, customer: c.data, kind: 'walkin' }); });
+        var kd = kindOf(c.data.mobile_number);
+        if (!vs.length) out.push({ vehicle: null, customer: c.data, kind: kd });
+        vs.forEach(function (v) { out.push({ vehicle: v, customer: c.data, kind: kd }); });
       }
     }
     if (plate.length >= 3 && !isPlaceholderPlate(plate)) {
@@ -133,5 +159,6 @@
   w.Walkin = { isWalkinId: isWalkinId, isOldWalkin: isOldWalkin, isRealMobile: isRealMobile,
     walkinShort: walkinShort, walkinIdFromShort: walkinIdFromShort, customerLabel: customerLabel,
     mobileDisplay: mobileDisplay, normalizePlate: normalizePlate, isPlaceholderPlate: isPlaceholderPlate,
-    createWalkin: createWalkin, convertWalkin: convertWalkin, search: walkinSearch };
+    createWalkin: createWalkin, convertWalkin: convertWalkin, search: walkinSearch,
+    resolveMobile: resolveMobile, linkWalkin: linkWalkin, linkOldVehicle: linkOldVehicle, unlinkCustomer: unlinkCustomer };
 })(window);
