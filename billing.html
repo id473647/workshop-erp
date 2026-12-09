@@ -3076,6 +3076,7 @@ supabaseClient.from('jc_photos').select('id',{count:'exact',head:true}).eq('job_
          → DOES update staff_ledger via upsertLedgerEntry
          → DOES write full audit record to jc_amendments table */
     async function adminAmendJC() {
+        await syncLinkedCustomer();
         const note = document.getElementById('amendNote')?.value.trim().toUpperCase();
         if (!note) return alert('Amendment reason is mandatory. It will be saved to the audit log.');
 
@@ -3644,11 +3645,25 @@ supabaseClient.from('jc_photos').select('id',{count:'exact',head:true}).eq('job_
         const open = job.status !== 'Closed' && job.status !== 'Cancelled';
         if (isWI && open && hdr && !document.getElementById('btnAddMobile')) {
             const b = document.createElement('button');
-            b.id = 'btnAddMobile'; b.type = 'button'; b.innerText = '📱 ADD MOBILE NUMBER';
+            b.id = 'btnAddMobile'; b.type = 'button'; b.innerText = '🔗 Link in CRM →';
             b.style.cssText = 'margin:2px auto 6px;padding:4px 10px;border-radius:5px;border:1px solid #f59e0b;background:#fffbeb;color:#92400e;font-weight:700;font-size:.72rem;cursor:pointer;';
-            b.onclick = addMobileToWalkin;
+            b.onclick = function () { window.open('utility-router.html?link=' + encodeURIComponent(Walkin.walkinShort(activeJobContext.customer_mobile)), '_blank'); };   /* F17-B: linking is done in CRM; this job card is not disturbed */
             hdr.insertAdjacentElement('afterend', b);
         }
+    }
+    /* F17-B: if this walk-in was linked to a real mobile in CRM while this page was open, quietly switch to the real customer (no reload prompt) */
+    async function syncLinkedCustomer() {
+        try {
+            const cur = activeJobContext?.customer_mobile;
+            if (!activeJobContext || !(Walkin.isWalkinId(cur) || Walkin.isOldWalkin(cur))) return;
+            const { data: jr } = await supabaseClient.from('job_cards').select('customer_mobile').eq('id', activeJobContext.id).maybeSingle();
+            let real = jr && jr.customer_mobile;
+            if ((!real || real === cur) && Walkin.isWalkinId(cur)) real = await Walkin.resolveMobile(supabaseClient, cur);
+            if (!real || real === cur) return;
+            activeJobContext.customer_mobile = real;
+            const { data: c } = await supabaseClient.from('customers').select('*').eq('mobile_number', real).maybeSingle();
+            if (c) { activeCustomerProfile = c; activeCustomerName = c.name || activeCustomerName; }
+        } catch (e) { /* never block billing */ }
     }
     async function addMobileToWalkin() {
         const wi = activeJobContext?.customer_mobile;
@@ -3671,6 +3686,7 @@ supabaseClient.from('jc_photos').select('id',{count:'exact',head:true}).eq('job_
     }
 
     async function commitInvoiceSettlement(modeTarget, statusTarget) {
+        await syncLinkedCustomer();
         if (modeTarget === 'Credit' && isWalkinCustomer()) { alert('Credit billing is not allowed for walk-in customers. Add a mobile number first.'); return; }
         /* B24: same early-click gap could save/close a job card before its data had loaded (totals read as 0). */
         if (!jcPageReady) { alert('⏳ This job card is still loading. Nothing was saved. Please wait a few seconds and try again.'); return; }
