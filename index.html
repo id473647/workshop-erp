@@ -689,6 +689,16 @@ async function queryMasterJobRegisters() {
         const { data: records, error } = await q;
         if (error) { tbody.innerHTML=`<tr><td colspan="5" style="color:var(--danger);text-align:center;padding:16px;">${error.message}</td></tr>`; return; }
 
+        /* F18 Stage B Part 2: which of these jobs have a refund waiting (one small query; failure just hides the flag) */
+        window._pendingRefundJcIds = new Set();
+        try {
+            const ids = (records || []).filter(r => r.status === 'Closed').map(r => r.id);
+            if (ids.length) {
+                const { data: pr } = await supabaseClient.from('customer_refunds').select('job_card_id').eq('refund_status','pending').in('job_card_id', ids);
+                (pr || []).forEach(r => window._pendingRefundJcIds.add(r.job_card_id));
+            }
+        } catch (e) { /* label only */ }
+
         const filtered = (records||[]).filter(row => {
             if (!queryVal) return true;
             return (row.customer_mobile && row.customer_mobile.toLowerCase().includes(queryVal))
@@ -756,6 +766,9 @@ async function queryMasterJobRegisters() {
 
             /* Badges */
             const creditBadge     = cust.credit > 0 ? `<span style="background:#fee2e2;color:#b91c1c;font-size:0.6rem;font-weight:700;padding:1px 5px;border-radius:10px;margin-left:4px;">₹ DUE</span>` : '';
+            /* F18 Stage B Part 2: "Reopened" label — a bill re-issued after a reopen (invoice_revision > 1), plus a refund-pending flag */
+            const revBadge = (job.invoice_revision > 1) ? `<span title="Bill was reopened and re-issued" style="background:#fef3c7;color:#92400e;font-size:0.6rem;font-weight:700;padding:1px 5px;border-radius:10px;margin-left:4px;">↻ REOPENED R${job.invoice_revision}</span>` : '';
+            const rfdBadge = (window._pendingRefundJcIds && window._pendingRefundJcIds.has(job.id)) ? `<span title="A customer refund is waiting to be handed over" style="background:#dcfce7;color:#15803d;font-size:0.6rem;font-weight:700;padding:1px 5px;border-radius:10px;margin-left:4px;">💸 REFUND DUE</span>` : '';
             const fsBadge         = (cust.freeService && (sessionRole==='service'||sessionRole==='admin')) ? `<span style="margin-left:4px;" title="Free service eligible">🎁</span>` : '';
 
             /* Problem preview */
@@ -820,7 +833,7 @@ async function queryMasterJobRegisters() {
                     ${timeHtml}
                 </td>
                 <td>
-                    <strong>${job.vehicles?.reg_number||'UNMAPPED'}</strong>${creditBadge}${fsBadge}
+                    <strong>${job.vehicles?.reg_number||'UNMAPPED'}</strong>${creditBadge}${fsBadge}${revBadge}${rfdBadge}
                     <br><span style="font-size:0.75rem;color:#64748b;">${cust.isWalkin ? cust.label : (job.customer_mobile||'')}</span>
                 </td>
                 <td>${valHtml}</td>
