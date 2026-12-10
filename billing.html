@@ -2524,14 +2524,23 @@ supabaseClient.from('jc_photos').select('id',{count:'exact',head:true}).eq('job_
         /* on-screen only: cancelled bill viewer + refund given */
         if (panel) {
             let h = '<button type="button" onclick="showCancelledBills()" style="background:#fff;border:1px solid #b91c1c;color:#b91c1c;border-radius:6px;padding:5px 10px;font-weight:700;font-size:0.78rem;cursor:pointer;">🗂 View cancelled earlier bill(s) (' + info.all.length + ')</button>';
-            if (rf && rf.refund_status === 'pending' && (sessionRole === 'service' || sessionRole === 'admin')) {
-                h += '<div style="margin-top:8px;border:1px solid #f59e0b;background:#fffbeb;border-radius:6px;padding:8px;font-size:0.8rem;">'
-                   + '<b>Refund due: ₹' + Math.round(rf.refund_amount) + '</b> &nbsp; Mode: <select id="sbRefundMode" style="padding:3px;"><option value="Cash">Cash</option><option value="UPI" disabled>UPI (available after Part 2)</option></select> '
-                   + '<button type="button" onclick="markRefundGivenHere(\'' + rf.id + '\')" style="background:#15803d;color:#fff;border:none;border-radius:5px;padding:5px 10px;font-weight:700;cursor:pointer;">REFUND GIVEN</button>'
-                   + (rf.refund_type === 'product_return' ? '<div style="font-size:0.7rem;color:#92400e;margin-top:4px;">Returned parts: stock is NOT restored here — use Utility → Customer Refunds for that (moves here in Part 2).</div>' : '')
-                   + '</div>';
-            } else if (rf && rf.refund_status === 'pending') {
-                h += '<div style="margin-top:8px;font-size:0.78rem;color:#92400e;">Refund ₹' + Math.round(rf.refund_amount) + ' pending — Service/Admin will hand it over.</div>';
+            window._sbRefund = rf;
+            const canHand = (sessionRole === 'service' || sessionRole === 'admin');
+            const isReturn = !!(rf && rf.refund_type === 'product_return' && Array.isArray(rf.returned_items) && rf.returned_items.length);
+            if (rf && (isReturn || rf.refund_status === 'pending' || rf.refund_status === 'paid')) {
+                h += '<div style="margin-top:8px;border:1px solid #f59e0b;background:#fffbeb;border-radius:6px;padding:8px;font-size:0.8rem;">';
+                h += '<div style="margin-bottom:6px;"><b>' + (rf.refund_status === 'paid' ? 'Refund ₹' + Math.round(rf.refund_amount) + ' — handed over' : (rf.refund_status === 'pending' ? 'Refund due: ₹' + Math.round(rf.refund_amount) : 'Refund')) + '</b>'
+                   + ' &nbsp; Slip size: <select id="sbSlipFmt" style="padding:3px;"><option value="thermal">Thermal</option><option value="a5">A5</option></select></div>';
+                if (rf.refund_status === 'pending' && canHand) {
+                    h += 'Paid by: <select id="sbRefundMode" style="padding:3px;"><option value="Cash">Cash</option><option value="UPI">UPI</option></select> ';
+                    if (isReturn && !rf.stock_restored) h += '<label style="margin-left:6px;"><input type="checkbox" id="sbRestoreStock"> Put returned goods back in stock</label> ';
+                    h += '<button type="button" onclick="markRefundGivenHere(\'' + rf.id + '\')" style="background:#15803d;color:#fff;border:none;border-radius:5px;padding:5px 10px;font-weight:700;cursor:pointer;margin-left:6px;">REFUND GIVEN</button> ';
+                } else if (rf.refund_status === 'pending') {
+                    h += '<span style="color:#92400e;">Service/Admin will hand over the refund.</span> ';
+                }
+                if (isReturn) h += '<button type="button" onclick="sbPrintSlip(\'return\')" style="background:#fff;border:1px solid #475569;border-radius:5px;padding:4px 9px;font-weight:700;cursor:pointer;">🖨 Goods-return slip</button> ';
+                if (rf.refund_status === 'paid') h += '<button type="button" onclick="sbPrintSlip(\'refund\')" style="background:#fff;border:1px solid #475569;border-radius:5px;padding:4px 9px;font-weight:700;cursor:pointer;">🖨 Refund slip</button>';
+                h += '</div>';
             }
             panel.innerHTML = h; panel.style.display = 'block';
         }
@@ -2554,16 +2563,81 @@ supabaseClient.from('jc_photos').select('id',{count:'exact',head:true}).eq('job_
         }).join('') || 'None.';
         document.getElementById('modalOldBills').style.display = 'flex';
     }
+    /* Put returned goods back into the real stock (variant LOT quantity). Uses the lot the item was billed from; for older items with no lot it uses the variant's most recent lot. Returns what was done / skipped. */
+    async function sbRestoreStock(items) {
+        const done = [], skipped = [];
+        for (const it of (items || [])) {
+            const qty = parseFloat(it.qty) || 0;
+            let lotId = it.lot_id || null;
+            try {
+                if (!lotId && it.variant_id) {
+                    const { data: l } = await supabaseClient.from('product_variant_lots').select('id').eq('variant_id', it.variant_id).order('received_date', { ascending: false }).limit(1);
+                    lotId = l && l[0] ? l[0].id : null;
+                }
+                if (!lotId || qty <= 0) { skipped.push(it.item_name); continue; }
+                const { data: lot, error: e1 } = await supabaseClient.from('product_variant_lots').select('current_qty').eq('id', lotId).single();
+                if (e1 || !lot) { skipped.push(it.item_name); continue; }
+                const { error: e2 } = await supabaseClient.from('product_variant_lots').update({ current_qty: (parseFloat(lot.current_qty) || 0) + qty }).eq('id', lotId);
+                if (e2) skipped.push(it.item_name); else done.push(it.item_name);
+            } catch (e) { skipped.push(it.item_name); }
+        }
+        return { done, skipped };
+    }
     async function markRefundGivenHere(refundId) {
         if (sessionRole !== 'service' && sessionRole !== 'admin') return alert('Only Service or Admin can hand over a refund.');
-        const mode = 'Cash';   /* UPI refunds need the EOD fix (Part 2) so the cash drawer is not wrongly reduced */
-        if (!confirm('Confirm: refund handed to the customer in ' + mode + '?\n\nThis is recorded in today\'s books and cannot be undone here.')) return;
-        const { error } = await supabaseClient.from('customer_refunds').update({
-            refund_status: 'paid', refunded_at: new Date().toISOString(), refunded_by: sessionRole, refund_source: 'service', payment_mode: mode
-        }).eq('id', refundId).eq('refund_status', 'pending');
+        const rf = window._sbRefund;
+        const mode = (document.getElementById('sbRefundMode') || {}).value === 'UPI' ? 'UPI' : 'Cash';
+        const restore = !!(document.getElementById('sbRestoreStock') || {}).checked && rf && Array.isArray(rf.returned_items);
+        if (!confirm('Confirm: refund of ₹' + Math.round(rf ? rf.refund_amount : 0) + ' handed to the customer by ' + mode + '?' + (restore ? '\nReturned goods will be added back to stock.' : '') + '\n\nThis is recorded in today\'s books and cannot be undone here.')) return;
+        const upd = { refund_status: 'paid', refunded_at: new Date().toISOString(), refunded_by: sessionRole, refund_source: 'service', payment_mode: mode };
+        const { error } = await supabaseClient.from('customer_refunds').update(upd).eq('id', refundId).eq('refund_status', 'pending');
         if (error) return alert('Could not record the refund: ' + error.message);
-        alert('✅ Refund recorded. A refund slip prints from Utility → Customer Refunds today; it moves here in Part 2.');
+        let msg = '✅ Refund recorded (' + mode + ').';
+        if (restore) {
+            const r = await sbRestoreStock(rf.returned_items);
+            if (r.done.length) await supabaseClient.from('customer_refunds').update({ stock_restored: true }).eq('id', refundId);
+            msg += '\nStock restored for ' + r.done.length + ' item(s).' + (r.skipped.length ? '\n⚠ Could not find stock lot for: ' + r.skipped.join(', ') + ' — add those back manually.' : '');
+        }
+        const fmt = (document.getElementById('sbSlipFmt') || {}).value || 'thermal';
+        Object.assign(rf, upd);
+        alert(msg);
+        sbPrintSlip('refund', rf, fmt);
         showHistoricalInvoice();
+    }
+    /* Goods-return slip / Refund slip — thermal (72mm) or A5, chosen by the user at print time */
+    function sbPrintSlip(kind, rfArg, fmtArg) {
+        const rf = rfArg || window._sbRefund; if (!rf) return;
+        const fmt = fmtArg || (document.getElementById('sbSlipFmt') || {}).value || 'thermal';
+        const job = activeJobContext || {};
+        const jcNo = job.jc_number || ('JC-' + String(targetJobId || '').split('-')[0].toUpperCase());
+        const entity = 'My Care Service Centre';
+        const now = new Date().toLocaleString('en-IN', { day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' });
+        const items = Array.isArray(rf.returned_items) ? rf.returned_items : [];
+        const isRefund = kind === 'refund';
+        const title = isRefund ? 'CUSTOMER REFUND SLIP' : 'GOODS RETURN SLIP';
+        const a5 = fmt === 'a5';
+        const css = a5
+            ? '@page{size:A5;margin:10mm} body{font-family:Arial,sans-serif;font-size:13px;color:#000;margin:0}.logos{display:flex;justify-content:space-between;align-items:center}.logos img{height:46px}'
+            : '@page{size:72mm auto;margin:2mm} body{font-family:"Courier New",monospace;font-size:11px;width:68mm;margin:0;color:#000}.logos{display:none}';
+        const rows = items.length ? items.map(i => '<tr><td>' + sbEsc(i.item_name) + '</td><td align="center">' + sbEsc(i.qty || 1) + '</td><td align="right">₹' + Math.round(parseFloat(i.total_price) || 0) + '</td></tr>').join('') : '<tr><td colspan="3">—</td></tr>';
+        const html = '<!DOCTYPE html><html><head><meta charset="UTF-8"><title>' + title + '</title><style>' + css + ' h2{text-align:center;margin:4px 0;font-size:' + (a5 ? '18px' : '13px') + '} .c{text-align:center} hr{border:0;border-top:1px dashed #000} table{width:100%;border-collapse:collapse} td,th{padding:2px 0;' + (a5 ? 'border-bottom:1px solid #ccc;' : '') + '} .big{font-size:' + (a5 ? '26px' : '18px') + ';font-weight:900;text-align:center} .sig{margin-top:' + (a5 ? '40px' : '24px') + ';display:flex;justify-content:space-between;font-size:10px} .sig div{border-top:1px solid #000;padding-top:2px;width:45%;text-align:center}</style></head><body>'
+            + '<div class="logos"><img src="logo-main.jpg" onerror="this.style.display=\'none\'"><img src="logo-green.png" onerror="this.style.display=\'none\'"></div>'
+            + '<h2>' + entity + '</h2><div class="c">GSTIN: 23ANAPB4613K1ZJ · Gurudwara Road, Ganj Betul</div><hr>'
+            + '<div class="c"><b>' + title + '</b></div><hr>'
+            + '<div>Date: ' + now + '</div><div>Job Card: <b>' + sbEsc(jcNo) + '</b>' + (job.invoice_revision > 1 ? ' (REV-' + job.invoice_revision + ')' : '') + '</div>'
+            + '<div>Customer: ' + sbEsc(rf.customer_mobile || job.customer_mobile || '—') + '</div>'
+            + '<div>Original bill: ₹' + Math.round(rf.original_amount || 0) + ' → Corrected bill: ₹' + Math.round(rf.corrected_amount || 0) + '</div><hr>'
+            + (isRefund || !items.length ? '' : '') + '<table><thead><tr><th align="left">Item returned</th><th>Qty</th><th align="right">Amount</th></tr></thead><tbody>' + rows + '</tbody></table><hr>'
+            + '<div class="c">' + (isRefund ? 'Refund handed to customer' : 'Refund to be paid') + '</div><div class="big">₹' + Math.round(rf.refund_amount || 0) + '</div>'
+            + '<div class="c">Mode: ' + sbEsc(rf.payment_mode || 'Cash') + (isRefund && rf.refunded_at ? ' · ' + sbDate(rf.refunded_at) : '') + '</div>'
+            + '<div style="font-size:10px;margin-top:4px;">Reason: ' + sbEsc(rf.reason || '—') + '</div>'
+            + (!isRefund ? '<div style="font-size:10px;">Goods received back from customer in the condition stated by staff. Refund follows as per the bill correction.</div>' : '')
+            + '<div class="sig"><div>Customer sign</div><div>' + sbEsc(String(rf.refunded_by || sessionRole || '').toUpperCase()) + ' sign</div></div>'
+            + '<div class="c" style="font-size:9px;margin-top:6px;">Computer generated · My Care ERP</div></body></html>';
+        const w = window.open('', '_blank', 'width=' + (a5 ? 700 : 380) + ',height=700');
+        if (!w) return alert('Pop-up blocked — allow pop-ups to print the slip.');
+        w.document.write(html); w.document.close();
+        setTimeout(() => { try { w.focus(); w.print(); } catch (e) {} }, 500);
     }
 
 
@@ -3366,6 +3440,8 @@ supabaseClient.from('jc_photos').select('id',{count:'exact',head:true}).eq('job_
                     unit_price      : i.unit_price || 0,
                     total_price     : i.total_price || 0,
                     product_master_id: i.product_master_id || null,
+                    variant_id      : i.variant_id || null,
+                    lot_id          : i.lot_id || null,
                     warehouse_type  : i.warehouse_type
                 })) : null,
                 stock_restored : false,
