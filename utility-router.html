@@ -259,16 +259,22 @@
         /* Restore stock if requested */
         if(restoreStock && refund.returned_items) {
             const items = Array.isArray(refund.returned_items) ? refund.returned_items : [];
+            /* F18 Stage B Part 2: stock now goes back into the variant LOT (the live stock), not the old product_master.current_stock which nothing reads any more */
+            const skipped = [];
             for(const item of items) {
-                if(!item.product_master_id) continue;
-                const {data:pm} = await supabaseClient.from('product_master')
-                    .select('current_stock').eq('id', item.product_master_id).single();
-                if(pm) {
-                    await supabaseClient.from('product_master').update({
-                        current_stock: (pm.current_stock || 0) + (parseInt(item.qty) || 1)
-                    }).eq('id', item.product_master_id);
+                const qty = parseFloat(item.qty) || 0;
+                let lotId = item.lot_id || null;
+                if(!lotId && item.variant_id) {
+                    const {data:l} = await supabaseClient.from('product_variant_lots').select('id').eq('variant_id', item.variant_id).order('received_date',{ascending:false}).limit(1);
+                    lotId = l && l[0] ? l[0].id : null;
                 }
+                if(!lotId || qty <= 0) { skipped.push(item.item_name || 'item'); continue; }
+                const {data:lot} = await supabaseClient.from('product_variant_lots').select('current_qty').eq('id', lotId).single();
+                if(!lot) { skipped.push(item.item_name || 'item'); continue; }
+                const {error:e2} = await supabaseClient.from('product_variant_lots').update({ current_qty: (parseFloat(lot.current_qty)||0) + qty }).eq('id', lotId);
+                if(e2) skipped.push(item.item_name || 'item');
             }
+            if(skipped.length) alert('Could not find a stock lot for: ' + skipped.join(', ') + '. Please add these back to stock manually.');
         }
 
         /* Print refund receipt */
@@ -293,7 +299,7 @@
             <div style="font-size:10px;text-align:center;">${refund.refund_type === 'money_refund' ? 'Money Refund — Price Correction' : 'Product Return Refund'}</div>
             <hr>
             <div class="big">₹${Math.round(refund.refund_amount)}</div>
-            <div class="center">Mode: Cash</div>
+            <div class="center">Mode: ${refund.payment_mode || 'Cash'}</div>
             <hr>
             <div style="font-size:10px;">Reason: ${refund.reason || '—'}</div>
             <div style="font-size:10px;">Original charge: ₹${Math.round(refund.original_amount)} | Corrected: ₹${Math.round(refund.corrected_amount)}</div>
