@@ -578,7 +578,7 @@ async function loadEodSummary(){
     supabaseClient.from('credit_payments').select('*')
       .gte('created_at',activeDate+'T00:00:00').lte('created_at',activeDate+'T23:59:59')
       .eq('paid_by_role',eodEntity),
-    supabaseClient.from('customer_refunds').select('refund_amount,refund_type')
+    supabaseClient.from('customer_refunds').select('refund_amount,refund_type,payment_mode')
       .eq('refund_status','paid')
       .eq('refund_source',eodEntity)
       .gte('refunded_at',activeDate+'T00:00:00')
@@ -597,7 +597,12 @@ async function loadEodSummary(){
   ]);
 
   const jobs=jobsRes.data||[], exp=expRes.data||[], credPays=credPaysRes.data||[];
+  /* F18 Stage B Part 2: a refund handed over by UPI leaves the bank, not the cash drawer — split by mode so only CASH refunds reduce Cash-in-Hand.
+     custRefundTotal keeps meaning "all refunds paid today" (cash + UPI) so every other use of it is unchanged. */
+  const _isUpiRefund=r=>String(r.payment_mode||'').toLowerCase().includes('upi');
+  const custRefundUpi=(refundsRes.data||[]).filter(_isUpiRefund).reduce((s,r)=>s+(parseFloat(r.refund_amount)||0),0);
   const custRefundTotal=(refundsRes.data||[]).reduce((s,r)=>s+(parseFloat(r.refund_amount)||0),0);
+  const custRefundCash=custRefundTotal-custRefundUpi;
   const openAdvJobs=openAdvRes.data||[];
 
   /* STEP 5: Check if any JC from this date was amended AFTER it was closed
@@ -669,7 +674,7 @@ async function loadEodSummary(){
 
   const cashIn=cash+advCashClosed+openAdvCash+ocCash;
   const upiIn=upi+ouUpi+advUpiClosed+openAdvUpi;
-  const cashInHand=cashIn-expCash-tpg-tpm-custRefundTotal;
+  const cashInHand=cashIn-expCash-tpg-tpm-custRefundCash;
   window._systemCIH=cashInHand;
 
   // Fetch lube data for Workshop snapshot (parallel, non-blocking)
@@ -721,7 +726,7 @@ async function loadEodSummary(){
     totalCashIn:cashIn, totalUpiIn:upiIn,
     openAdvTotal, openAdvCash, openAdvUpi, openAdvCount:openAdvJobs.length,
     expCash, expByCat, labourPay, tpg, tpm,
-    custRefundTotal,
+    custRefundTotal, custRefundCash, custRefundUpi,
     cashInHand, systemCIH:cashInHand,
     lubeByBrand:Object.entries(lubeByBrand).map(([brand,d])=>({brand,qty:Math.round(d.qty),litres:d.litres}))
   };
@@ -790,9 +795,9 @@ async function loadEodSummary(){
         ${Object.keys(expByCat).length?Object.keys(expByCat).map(k=>`<tr><td>${k}</td><td>${fmt(expByCat[k])}</td></tr>`).join(''):'<tr><td colspan="2" style="text-align:center;color:#94a3b8;">No expenses</td></tr>'}
       </tbody></table></div>
       ${labourPay>0?`<div class="jc-detail-box" style="background:#fff7ed;border:1px solid #fde68a;margin-top:8px;">💰 Labour Payments (Commission Paid Today): <b style="color:#854d0e;">${fmt(labourPay)}</b></div>`:''}
-      ${custRefundTotal>0?`<div class="jc-detail-box" style="background:#fef2f2;border:1px solid #fca5a5;margin-top:8px;">💸 Customer Refunds Paid Today: <b style="color:#b91c1c;">${fmt(custRefundTotal)}</b></div>`:''}
+      ${custRefundTotal>0?`<div class="jc-detail-box" style="background:#fef2f2;border:1px solid #fca5a5;margin-top:8px;">💸 Customer Refunds Paid Today: <b style="color:#b91c1c;">${fmt(custRefundTotal)}</b>${custRefundUpi>0?` <span style="font-size:.78rem;color:#7f1d1d;">(Cash ${fmt(custRefundCash)} · UPI ${fmt(custRefundUpi)} — UPI refunds do not reduce cash in hand)</span>`:''}</div>`:''}
       <div class="jc-detail-box" style="display:inline-block;margin-top:8px;">
-        Cash in Hand = ${fmt(cashIn)} − ${fmt(expCash)} − ${fmt(tpg)} − ${fmt(tpm)}${custRefundTotal>0?` − ${fmt(custRefundTotal)} (refunds)`:''} = <b>${fmt(cashInHand)}</b>
+        Cash in Hand = ${fmt(cashIn)} − ${fmt(expCash)} − ${fmt(tpg)} − ${fmt(tpm)}${custRefundCash>0?` − ${fmt(custRefundCash)} (cash refunds)`:''} = <b>${fmt(cashInHand)}</b>
         ${labourPay>0?`<span style="font-size:.78rem;color:#854d0e;margin-left:8px;">(incl. ₹${fmt(labourPay)} commission paid)</span>`:''}
       </div>`;
   } else {
