@@ -839,6 +839,7 @@
             </div>
             <div class="receipt-meta" style="display:flex; justify-content:space-between;"><div>Date: <span id="thDate">--</span></div><div>Time: <span id="thTime">--</span></div></div>
             <div class="receipt-meta" style="margin-top:2px;">Bill Hash: <strong id="thBillNo">--</strong></div>
+            <div id="thReplacesLine" class="receipt-meta" style="display:none; color:#b91c1c; font-size:0.68rem; font-weight:700; border:1px dashed #b91c1c; padding:2px 4px; margin-top:3px;"></div>
             <div class="receipt-meta" style="margin-top:2px;">Client: <strong id="thClientInfo">--</strong></div>
             <div class="receipt-meta" style="margin-top:2px;">Vehicle: <strong id="thAssetInfo">--</strong></div>
             <div class="receipt-divider"></div>
@@ -870,6 +871,7 @@
             </div>
             <div class="receipt-divider"></div>
             <div class="a6f-nettotal" style="display:flex; justify-content:space-between; font-size:1.1rem; font-weight:900; border-top:2px solid black; border-bottom:2px solid black; padding:5px 0; margin:4px 0;"><span>NET PAYABLE:</span><span id="thNet">₹0</span></div>
+            <div id="thSettleBlock" class="a6f-settle" style="display:none; font-size:0.72rem; border:1px solid #444; padding:3px 5px; margin:3px 0;"></div>
             <!-- GST Note — simple CGST/SGST disclosure; populated by populateReceiptDocument() -->
             <div id="gstNoteSection" class="a6f-gstnote" style="display:none; font-size:0.65rem; color:#555; border-top:1px dashed black; margin-top:4px; padding-top:3px; text-align:center; line-height:1.7;">
                 <span id="gstNoteText"></span>
@@ -884,11 +886,23 @@
             <div class="receipt-footer a6f-computer" id="receiptFooterDynamicText">Computer Generated Document.<br>Thank You.</div>
             </div>
         </div>
+        <div id="stageBPanel" class="no-print" style="display:none; margin:8px 0;"></div>
         <div class="action-strip-bar no-print">
             <button class="btn-ui-action" style="background:#64748b; color:white; font-weight:700;" onclick="window.location.href='index.html'">↩️ RETURN</button>
             <button class="btn-ui-action" style="background:#2563eb; color:white; font-weight:700;" onclick="triggerPrintSelection()">🖨️ PRINT</button>
             <button class="btn-ui-action" style="background:#25d366; color:white; font-weight:700;" onclick="dispatchWhatsAppImageReceipt()">💬 WA</button>
         </div>
+    </div>
+</div>
+
+<!-- F18 Stage B (Part 1): cancelled earlier bill(s) viewer — read-only -->
+<div id="modalOldBills" class="overlay-modal">
+    <div class="modal-card" style="max-width:520px;">
+        <div style="display:flex; justify-content:space-between; align-items:center; border-bottom:1px solid var(--border); padding-bottom:8px; margin-bottom:10px;">
+            <h3 style="margin:0; color:#b91c1c;">Cancelled earlier bill(s)</h3>
+            <button onclick="document.getElementById('modalOldBills').style.display='none'" style="border:none; background:none; font-size:1.2rem; font-weight:700; cursor:pointer;">×</button>
+        </div>
+        <div id="oldBillsBody" style="max-height:60vh; overflow:auto;"></div>
     </div>
 </div>
 
@@ -2437,8 +2451,121 @@ supabaseClient.from('jc_photos').select('id',{count:'exact',head:true}).eq('job_
         } catch(e) {
             console.warn('Amendment/refund fetch skipped:', e.message);
         }
+        prepareReplacedBillInfo(amendments, refunds);   /* F18 Stage B Part 1 */
         populateReceiptDocument(activeJobContext.payment_mode, activeJobContext.total_invoice_value, activeJobContext, amendments, refunds);
     }
+
+    /* ══════════ F18 STAGE B (PART 1) — "Replaces bill" line, paid/refund/balance block, cancelled-bill viewer, refund given ══════════ */
+    function sbEsc(t) { return String(t == null ? '' : t).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+    function sbDate(d) { return new Date(d).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' }); }
+    /* A "financial" amendment = one that changed the bill amount (or flagged revision_bumped). Newest first in, newest first out. */
+    function sbFinancialAmendments(amendments) {
+        return (amendments || []).filter(a => {
+            const vb = a.values_before || {}, va = a.values_after || {};
+            if (va.revision_bumped === true) return true;
+            if (va.revision_bumped === false) return false;
+            return Math.abs((parseFloat(vb.total_invoice_value) || 0) - (parseFloat(va.total_invoice_value) || 0)) > 0.5;
+        });
+    }
+    function computeReplacedBill(amendments, job) {
+        const fin = sbFinancialAmendments(amendments);
+        if (!fin.length) return null;
+        const bills = fin.map((a, i) => {
+            const older = fin[i + 1];
+            const vb = a.values_before || {};
+            return {
+                id: a.id, total: parseFloat(vb.total_invoice_value) || 0,
+                date: older ? older.created_at : (job && job.closed_at) || a.created_at,
+                cash: parseFloat(vb.cash_amount) || 0, upi: parseFloat(vb.upi_amount) || 0, credit: parseFloat(vb.credit_amount) || 0,
+                mode: vb.payment_mode || '', items: Array.isArray(vb.items) ? vb.items : null,
+                by: a.amended_by, when: a.created_at, note: a.amendment_note
+            };
+        });
+        return { latest: bills[0], all: bills, amendmentId: fin[0].id };
+    }
+    function prepareReplacedBillInfo(amendments, refunds) {
+        const line = document.getElementById('thReplacesLine'), blk = document.getElementById('thSettleBlock'), panel = document.getElementById('stageBPanel');
+        window._replacesLine = ''; window._settleBlockHTML = '';
+        if (line) { line.style.display = 'none'; line.innerText = ''; }
+        if (blk)  { blk.style.display  = 'none'; blk.innerHTML = ''; }
+        if (panel) { panel.style.display = 'none'; panel.innerHTML = ''; }
+        let info = null;
+        try { info = computeReplacedBill(amendments, activeJobContext); } catch (e) { info = null; }
+        if (!info) return;
+        const b = info.latest;
+        const N = parseFloat(activeJobContext && activeJobContext.total_invoice_value) || 0;
+        const txt = 'Replaces bill of ' + sbDate(b.date) + ' ₹' + Math.round(b.total) + ' (CANCELLED)';
+        window._replacesLine = sbEsc(txt);
+        if (line) { line.innerText = txt; line.style.display = 'block'; }
+
+        /* paid / refund / balance block — only when the earlier bill carried no credit (credit-linked bills are settled in the credit ledger) */
+        const rf = (refunds || []).find(r => r.amendment_id === info.amendmentId) || null;
+        let rows = '<div style="display:flex;justify-content:space-between;"><span>Cancelled bill (' + sbDate(b.date) + '):</span><strong>₹' + Math.round(b.total) + '</strong></div>';
+        if (b.credit > 0.5) {
+            rows += '<div style="font-size:0.66rem;">Earlier bill included credit ₹' + Math.round(b.credit) + ' — see the credit ledger for what is still due.</div>';
+        } else {
+            const P = b.cash + b.upi, diff = Math.round((N - P) * 100) / 100;
+            rows += '<div style="display:flex;justify-content:space-between;"><span>Already paid on earlier bill:</span><strong>₹' + Math.round(P) + '</strong></div>';
+            rows += '<div style="display:flex;justify-content:space-between;"><span>Adjusted against this bill:</span><strong>−₹' + Math.round(Math.min(P, N)) + '</strong></div>';
+            if (diff < -0.5) {
+                const amt = Math.round(-diff);
+                if (rf && rf.refund_status === 'paid') rows += '<div style="display:flex;justify-content:space-between;color:#15803d;font-weight:900;"><span>REFUNDED (' + sbEsc(rf.payment_mode || 'Cash') + ', ' + sbDate(rf.refunded_at) + '):</span><span>₹' + amt + '</span></div>';
+                else rows += '<div style="display:flex;justify-content:space-between;color:#15803d;font-weight:900;"><span>REFUND DUE to customer:</span><span>₹' + amt + '</span></div>';
+            } else if (diff > 0.5) {
+                const md = String(activeJobContext.payment_mode || '');
+                rows += '<div style="display:flex;justify-content:space-between;color:#b91c1c;font-weight:900;"><span>' + (md === 'Credit' ? 'BALANCE ON CREDIT' : 'BALANCE PAID NOW (' + sbEsc(md) + ')') + ':</span><span>₹' + Math.round(diff) + '</span></div>';
+            } else {
+                rows += '<div style="text-align:center;font-weight:700;">Fully adjusted — nothing more to pay</div>';
+            }
+        }
+        window._settleBlockHTML = '<div class="a6f-settle" style="font-size:0.7rem;border:1px solid #444;padding:3px 5px;margin:3px 0;">' + rows + '</div>';
+        if (blk) { blk.innerHTML = rows; blk.style.display = 'block'; }
+
+        /* on-screen only: cancelled bill viewer + refund given */
+        if (panel) {
+            let h = '<button type="button" onclick="showCancelledBills()" style="background:#fff;border:1px solid #b91c1c;color:#b91c1c;border-radius:6px;padding:5px 10px;font-weight:700;font-size:0.78rem;cursor:pointer;">🗂 View cancelled earlier bill(s) (' + info.all.length + ')</button>';
+            if (rf && rf.refund_status === 'pending' && (sessionRole === 'service' || sessionRole === 'admin')) {
+                h += '<div style="margin-top:8px;border:1px solid #f59e0b;background:#fffbeb;border-radius:6px;padding:8px;font-size:0.8rem;">'
+                   + '<b>Refund due: ₹' + Math.round(rf.refund_amount) + '</b> &nbsp; Mode: <select id="sbRefundMode" style="padding:3px;"><option value="Cash">Cash</option><option value="UPI" disabled>UPI (available after Part 2)</option></select> '
+                   + '<button type="button" onclick="markRefundGivenHere(\'' + rf.id + '\')" style="background:#15803d;color:#fff;border:none;border-radius:5px;padding:5px 10px;font-weight:700;cursor:pointer;">REFUND GIVEN</button>'
+                   + (rf.refund_type === 'product_return' ? '<div style="font-size:0.7rem;color:#92400e;margin-top:4px;">Returned parts: stock is NOT restored here — use Utility → Customer Refunds for that (moves here in Part 2).</div>' : '')
+                   + '</div>';
+            } else if (rf && rf.refund_status === 'pending') {
+                h += '<div style="margin-top:8px;font-size:0.78rem;color:#92400e;">Refund ₹' + Math.round(rf.refund_amount) + ' pending — Service/Admin will hand it over.</div>';
+            }
+            panel.innerHTML = h; panel.style.display = 'block';
+        }
+        window._sbBills = info.all;
+    }
+    function showCancelledBills() {
+        const bills = window._sbBills || [];
+        const body = document.getElementById('oldBillsBody');
+        body.innerHTML = bills.map((b, i) => {
+            let items = '<div style="font-size:0.75rem;color:#64748b;">Item details were not saved for this older amendment (only the total).</div>';
+            if (b.items && b.items.length) {
+                items = '<table style="width:100%;font-size:0.78rem;border-collapse:collapse;"><tbody>' + b.items.filter(x => !x.is_deleted).map(x =>
+                    '<tr><td style="padding:2px 0;">' + sbEsc(x.item_name) + (x.qty > 1 ? ' × ' + sbEsc(x.qty) : '') + '</td><td align="right">₹' + Math.round(parseFloat(x.total_price) || 0) + '</td></tr>').join('') + '</tbody></table>';
+            }
+            return '<div style="position:relative;border:1px solid #fca5a5;border-radius:8px;padding:10px;margin-bottom:10px;background:#fff7f7;">'
+                + '<div style="position:absolute;right:10px;top:8px;transform:rotate(-6deg);border:3px solid #b91c1c;color:#b91c1c;font-weight:900;padding:2px 8px;font-size:0.85rem;background:#fff7f7;">CANCELLED</div>'
+                + '<div style="font-weight:800;">Bill of ' + sbDate(b.date) + ' &nbsp; ₹' + Math.round(b.total) + '</div>'
+                + '<div style="font-size:0.72rem;color:#64748b;margin-bottom:6px;">Paid: Cash ₹' + Math.round(b.cash) + ' · UPI ₹' + Math.round(b.upi) + (b.credit > 0 ? ' · Credit ₹' + Math.round(b.credit) : '') + '<br>Cancelled by ' + sbEsc(String(b.by || '').toUpperCase()) + ' on ' + sbDate(b.when) + ' — reason: ' + sbEsc(b.note || '—') + '</div>'
+                + items + '</div>';
+        }).join('') || 'None.';
+        document.getElementById('modalOldBills').style.display = 'flex';
+    }
+    async function markRefundGivenHere(refundId) {
+        if (sessionRole !== 'service' && sessionRole !== 'admin') return alert('Only Service or Admin can hand over a refund.');
+        const mode = 'Cash';   /* UPI refunds need the EOD fix (Part 2) so the cash drawer is not wrongly reduced */
+        if (!confirm('Confirm: refund handed to the customer in ' + mode + '?\n\nThis is recorded in today\'s books and cannot be undone here.')) return;
+        const { error } = await supabaseClient.from('customer_refunds').update({
+            refund_status: 'paid', refunded_at: new Date().toISOString(), refunded_by: sessionRole, refund_source: 'service', payment_mode: mode
+        }).eq('id', refundId).eq('refund_status', 'pending');
+        if (error) return alert('Could not record the refund: ' + error.message);
+        alert('✅ Refund recorded. A refund slip prints from Utility → Customer Refunds today; it moves here in Part 2.');
+        showHistoricalInvoice();
+    }
+
 
     /*
      * PHASE 3: validateAndApplyCoupon
@@ -3200,12 +3327,18 @@ supabaseClient.from('jc_photos').select('id',{count:'exact',head:true}).eq('job_
         };
         const changedFields = Object.keys(valuesAfter)
             .filter(k => String(window._amendmentSnapshot?.[k]) !== String(valuesAfter[k]));
+        /* F18 Stage B: remember the old bill's lines (so the cancelled bill can be shown later) and whether this save re-issued the bill */
+        valuesAfter.revision_bumped = !!willBumpRevision;
+        valuesAfter.revision = nextRevision;
+        const valuesBeforeSb = Object.assign({}, window._amendmentSnapshot || {}, {
+            items: (window._amendmentSnapshotItems || []).map(i => ({ item_name: i.item_name, qty: i.qty, unit_price: i.unit_price, total_price: i.total_price, warehouse_type: i.warehouse_type, is_deleted: !!i.is_deleted }))
+        });
         const { data: amendData } = await supabaseClient.from('jc_amendments').insert({
             job_card_id   : targetJobId,
             amended_by    : sessionRole,
             amendment_note: note,
             fields_changed: changedFields,
-            values_before : window._amendmentSnapshot || {},
+            values_before : valuesBeforeSb,
             values_after  : valuesAfter
         }).select('id').single();
         const amendmentId = amendData?.id;
@@ -3922,7 +4055,7 @@ supabaseClient.from('jc_photos').select('id',{count:'exact',head:true}).eq('job_
             await supabaseClient.from('customer_complaints').update({ status: 'Closed' }).eq('id', activeComplaintRecord.id);
         }
 
-        if(!error) { if(statusTarget === 'Closed') { populateReceiptDocument(modeTarget, netVal, updates); if(modeTarget === 'Credit') document.getElementById('thermalShopName').innerHTML = "My Care Service Center<br><span style='color:red; font-size:1.4rem; font-weight:900;'>CREDIT BILL</span>"; else document.getElementById('thermalShopName').innerHTML = "My Care Service Center"; } else { alert("Operational draft saved safely."); window.location.href = 'index.html'; } } else { alert("Database Error: " + error.message); }
+        if(!error) { if(statusTarget === 'Closed') { prepareReplacedBillInfo([], []); populateReceiptDocument(modeTarget, netVal, updates); if(modeTarget === 'Credit') document.getElementById('thermalShopName').innerHTML = "My Care Service Center<br><span style='color:red; font-size:1.4rem; font-weight:900;'>CREDIT BILL</span>"; else document.getElementById('thermalShopName').innerHTML = "My Care Service Center"; } else { alert("Operational draft saved safely."); window.location.href = 'index.html'; } } else { alert("Database Error: " + error.message); }
     }
 
     function populateReceiptDocument(paymentMode, finalNet, scopeVals, amendments, refunds) { amendments = amendments || []; refunds = refunds || []; const mopedAmt = parseFloat(scopeVals.moped_total) || 0; const greenAmt = parseFloat(scopeVals.green_total) || 0; const labourAmt = parseFloat(scopeVals.labour_charges) || 0; if (mopedAmt > 0) { renderMultiEntityReceipt(paymentMode, finalNet, scopeVals, mopedAmt, greenAmt, labourAmt); return; } const dateSource = activeJobContext.closed_at || new Date(); document.getElementById('thDate').innerText = new Date(dateSource).toLocaleDateString('en-IN'); document.getElementById('thTime').innerText = new Date(dateSource).toLocaleTimeString('en-IN', {hour: '2-digit', minute:'2-digit'}); const billNoBase = activeJobContext.jc_number || `JC-${targetJobId.split('-')[0].toUpperCase()}`; const invRev = parseInt(activeJobContext.invoice_revision) || 1; document.getElementById('thBillNo').innerText = invRev > 1 ? `${billNoBase}  (REV-${invRev})` : billNoBase; document.getElementById('thClientInfo').innerText = `${activeJobContext.customer_mobile || ''} | ${activeCustomerName}`; const vehMakeModel = activeJobContext.vehicles?.make_model || 'Unknown'; const vehReg = activeJobContext.vehicles?.reg_number || 'UNMAPPED'; document.getElementById('thAssetInfo').innerText = `${vehReg} (${vehMakeModel})`; document.getElementById('thProblem').innerText = activeJobContext.problem_mentioned || 'Routine Maintenance'; const container = document.getElementById('thStackedItemsContainer'); container.innerHTML = ''; let totalMrpValue = 0; let totalActualValue = 0; lineItemsLocalMemory.forEach(line => { const mrpSnap = parseFloat(line.mrp_at_billing)||0; const tp = parseFloat(line.total_price)||0; if (mrpSnap > 0) totalMrpValue += mrpSnap*(parseFloat(line.qty)||1); totalActualValue += tp; if(line.warehouse_type === 'Service') { const preStr = line.item_name.startsWith('[LATHE]') ? '[Lathe]' : '[Service]'; const cleanName = line.item_name.replace('[LATHE]', '').trim(); const svcQty = parseFloat(line.qty) || 1; const svcRateRaw = svcQty > 0 ? (parseFloat(line.total_price) / svcQty) : (parseFloat(line.unit_price) || 0); const svcRate = Number.isInteger(svcRateRaw) ? svcRateRaw : parseFloat(svcRateRaw.toFixed(2)); const svcGstPct = parseFloat(line.gst_percent) || 18; const svcMrpSnap = parseFloat(line.mrp_at_billing) || 0; const svcMrpLine = (svcMrpSnap > 0 && svcRate < svcMrpSnap) ? `<div style="font-size:0.65rem;color:#7c3aed;">MRP: ₹${svcMrpSnap}</div>` : ''; container.innerHTML += `<div style="border-bottom:1px dotted #ccc; padding-bottom:2px; margin-bottom:2px;"><div class="receipt-item-row"><span class="receipt-item-desc"><strong>${preStr} ${cleanName}</strong></span><span class="receipt-item-val">₹${line.total_price}</span></div><div class="receipt-item-sub"><span>Qty: ${svcQty} ${line.unit_metric||'Pkg'}&nbsp;&nbsp;Rate: ₹${svcRate}&nbsp;&nbsp;${svcGstPct}% GST</span></div>${svcMrpLine}</div>`; } else { const truncName = line.item_name; let displayRate = (line.qty && line.qty > 0) ? (parseFloat(line.total_price) / parseFloat(line.qty)) : (parseFloat(line.unit_price) || 0); const displayRateRounded = Number.isInteger(displayRate) ? displayRate : parseFloat(displayRate.toFixed(2)); const gstPct = parseFloat(line.gst_percent) || 18; const mrpLine = (mrpSnap > 0 && displayRateRounded < mrpSnap) ? `<div style="font-size:0.65rem;color:#7c3aed;">MRP: ₹${mrpSnap}</div>` : ''; container.innerHTML += `<div style="border-bottom:1px dotted #ccc; padding-bottom:2px; margin-bottom:2px;"><div class="receipt-item-row"><span class="receipt-item-desc"><strong>${truncName}</strong></span><span class="receipt-item-val">₹${line.total_price}</span></div><div class="receipt-item-sub"><span>Qty: ${line.qty} ${line.unit_metric||'Pcs'}&nbsp;&nbsp;Rate: ₹${displayRateRounded}&nbsp;&nbsp;${gstPct}% GST</span></div>${mrpLine}</div>`; } }); const pUsed = parseFloat(scopeVals.points_used) || 0; const advSrv = parseFloat(scopeVals.advance_service) || 0; const prepGrn = parseFloat(scopeVals.prepaid_green) || 0; const prepMop = parseFloat(scopeVals.prepaid_moped) || 0; const totalSavings = totalMrpValue > 0 ? Math.round(totalMrpValue - (parseFloat(finalNet) + advSrv + prepGrn + prepMop)) : 0; const savingsEl = document.getElementById('receiptSavingsSummary'); if (totalMrpValue > 0 && totalSavings > 0) { savingsEl.style.display = 'block'; savingsEl.innerHTML = `<div style="display:flex;justify-content:space-between;font-weight:700;font-size:0.82rem;"><span>Total MRP Value:</span><span>₹${Math.round(totalMrpValue)}</span></div><div style="display:flex;justify-content:space-between;font-size:0.95rem;font-weight:900;color:#15803d;"><span>YOU SAVED TODAY:</span><span>₹${totalSavings}</span></div>`; } else { savingsEl.style.display = 'none'; } const grossSpares = Math.round(lineItemsLocalMemory.filter(function(ln){ return ln.warehouse_type !== 'Service'; }).reduce(function(s,ln){ return s + (parseFloat(ln.total_price)||0); }, 0)); document.getElementById('thPartsSum').innerText = `₹${grossSpares}`; let autoPartsDiscountValue = 0; if(activeGlobalDiscountPercent > 0) { autoPartsDiscountValue = grossSpares * (activeGlobalDiscountPercent / 100); document.getElementById('thPartsDiscRow').style.display = 'flex'; document.getElementById('thPartsDiscSum').innerText = `-₹${Math.round(autoPartsDiscountValue)}`; } else { document.getElementById('thPartsDiscRow').style.display = 'none'; } document.getElementById('thLaborSum').innerText = `₹${parseFloat(scopeVals.labour_charges)||0}`; const dLathe = document.getElementById('rowLatheSum'); if (scopeVals.lathe_welding > 0) { dLathe.style.display = 'flex'; document.getElementById('thLatheSum').innerText = `₹${scopeVals.lathe_welding}`; } else { dLathe.style.display = 'none'; } const dDisc = document.getElementById('rowDiscSum'); const vDisc = (sessionRole === 'service' || sessionRole === 'admin') ? parseFloat(document.getElementById('vTotalServiceDisc').value) || 0 : parseFloat(document.getElementById('vFlatDisc').value) || 0; if (vDisc > 0) { dDisc.style.display = 'flex'; document.getElementById('thDiscSum').innerText = `-₹${vDisc}`; } else { dDisc.style.display = 'none'; }
@@ -4084,7 +4217,7 @@ supabaseClient.from('jc_photos').select('id',{count:'exact',head:true}).eq('job_
         const isLoyaltyMemberForPromo = !!(activeCustomerProfile && activeCustomerProfile.is_loyalty_member === true);
         const comboPromoLineHTML = isLoyaltyMemberForPromo ? '' : `<div class="a6f-promo" style="font-size:0.7rem;border-top:1px dashed #000;border-bottom:1px dashed #000;padding:5px 0;margin-top:8px;margin-bottom:5px;text-align:center;"><b>ऑफर:</b> क्या आप जानते हैं? मात्र ₹10 में हमारे लॉयल्टी प्रोग्राम से जुड़ें और अपनी छठी सर्विस बिल्कुल मुफ्त पाएं!</div>`;
         const comboComputerGeneratedLineHTML = `<div class="a6f-computer" style="font-size:0.65rem;text-align:center;margin-top:5px;">Computer Generated Document.<br>Thank You.</div>`;
-        const myCareFooterHTML = `<div class="me-divider"></div><div class="me-total a6f-nettotal">My Care Payable: <strong>₹${myCareSub}</strong></div>${myCareGstNoteHTML}${comboPromoLineHTML}${comboComputerGeneratedLineHTML}`; /* Sub-Phase 11B.46: wrapper ids let the A6 print pagination find and re-chunk this content; on-screen HTML is unchanged, just wrapped */ const myCareHTML = hasMyCare ? `<div class="me-section" id="meSectionMyCare"><div id="meHeaderMyCare">${myCareHeaderHTML}</div><div id="meItemsMyCare">${myCareItemsHTML}</div><div id="meFooterMyCare">${myCareFooterHTML}</div></div>` : ''; const mopedHeaderHTML = `<div class="me-header"><strong>Moped House</strong><br><span class="me-gst">GSTIN: 23AALPB2424J1Z4</span><br><span class="me-addr">Gurudwara Road, Ganj Betul | PH: 9425304314, 9425002214</span></div><div class="me-meta"><span>Bill: ${jcRef}</span><span>${dateStr} ${timeStr}</span></div><div class="me-meta">Client: ${custInfo}</div><div class="me-meta">Vehicle: ${vehInfo}</div><div class="me-divider"></div>`; const mopedItemsHTML = `${buildLineHTML(mopedLines)}`; const mopedFooterHTML = `<div class="me-divider"></div><div class="me-total a6f-nettotal">Moped Payable: <strong>₹${mopedAmt}</strong></div>${mopedGstNoteHTML}${comboPromoLineHTML}${comboComputerGeneratedLineHTML}`; const mopedHTML = `<div class="me-section" id="meSectionMoped"><div id="meHeaderMoped">${mopedHeaderHTML}</div><div id="meItemsMoped">${mopedItemsHTML}</div><div id="meFooterMoped">${mopedFooterHTML}</div></div>`; let totalMrpValue = 0; lineItemsLocalMemory.forEach(l => { const m = parseFloat(l.mrp_at_billing)||0; if (m > 0) totalMrpValue += m * (parseFloat(l.qty)||1); }); const pUsed = parseFloat(sv.points_used) || 0; const advSrv = parseFloat(sv.advance_service) || 0; const prepGrn = parseFloat(sv.prepaid_green) || 0; const prepMop = parseFloat(sv.prepaid_moped) || 0; const totalSavings = totalMrpValue > 0 ? Math.round(totalMrpValue - (parseFloat(finalNet) + advSrv + prepGrn + prepMop)) : 0; const pointsRowHTML = pUsed > 0 ? `<div class="me-sum-row" style="color:#0369a1;"><span>Points Used</span><strong>-₹${pUsed}</strong></div>` : ''; const advSrvRowHTML = advSrv > 0 ? `<div class="me-sum-row" style="color:#dc2626;"><span>Less Advance</span><strong>-₹${advSrv}</strong></div>` : ''; const prepGrnRowHTML = prepGrn > 0 ? `<div class="me-sum-row" style="color:#dc2626;"><span>Less Advance Deposit</span><strong>-₹${prepGrn}</strong></div>` : ''; const prepMopRowHTML = prepMop > 0 ? `<div class="me-sum-row" style="color:#dc2626;"><span>Less Advance Deposit Earlier</span><strong>-₹${prepMop}</strong></div>` : ''; const savingsHTML = (totalMrpValue > 0 && totalSavings > 0) ? `<div style="border-top:1px dashed #000;margin-top:5px;padding-top:4px;"><div style="display:flex;justify-content:space-between;font-weight:700;font-size:0.82rem;"><span>Total MRP Value:</span><span>₹${Math.round(totalMrpValue)}</span></div><div style="display:flex;justify-content:space-between;font-size:0.95rem;font-weight:900;color:#15803d;"><span>YOU SAVED TODAY:</span><span>₹${totalSavings}</span></div></div>` : ''; /* P3: Referral discount for summary */ const refDiscHTML = (referralDiscountActive && referralDiscountAmount > 0) ? `<div class=\"me-sum-row\" style=\"color:#15803d;\"><span>Referral Discount (${activeJobContext.referral_code})</span><strong>-₹${referralDiscountAmount}</strong></div>` : ''; const summaryHTML = `<div class="me-summary"><div class="a6f-summary-title" style="font-weight:700;font-size:0.85rem;margin-bottom:4px;">PAYMENT SUMMARY</div>${hasMyCare?`<div class="me-sum-row"><span>My Care Service Center</span><strong>₹${myCareSub}</strong></div>`:''}<div class="me-sum-row"><span>Moped House</span><strong>₹${mopedAmt}</strong></div>${refDiscHTML}${pointsRowHTML}${advSrvRowHTML}${prepGrnRowHTML}${prepMopRowHTML}<div style="border-top:1px solid #000;margin:4px 0;"></div><div class="me-sum-row a6f-summary-total" style="font-size:1rem;"><strong>TOTAL PAYABLE</strong><strong>₹${finalNet}</strong></div><div class="a6f-summary-words" style="font-size:0.75rem;margin-top:4px;">${finalNet} Only</div><div class="a6f-summary-mode" style="font-weight:700;margin-top:4px;">Mode: ${payMode}</div></div>`; /* P3: Combined logo block at top of multi-entity receipt */ const logoHTML = `<div style="text-align:center;border-bottom:1px dashed #000;padding-bottom:6px;margin-bottom:8px;"><img src="logo-main.jpg" onerror="this.style.display='none'" style="height:28px;filter:grayscale(100%);margin-right:6px;vertical-align:middle;"><img src="logo-green.png" onerror="this.style.display='none'" style="height:28px;filter:grayscale(100%);vertical-align:middle;"></div>`; const meSummaryBlockHTML = `<div id="meSummaryBlock">${summaryHTML}${savingsHTML}</div>`; document.getElementById('multiEntityReceiptTarget').innerHTML = logoHTML + myCareHTML + mopedHTML + meSummaryBlockHTML; document.getElementById('modalReceipt').style.display = 'flex'; document.getElementById('renderThermalReceiptTarget').style.display = 'none'; document.getElementById('multiEntityReceiptTarget').style.display = 'block'; /* Sub-Phase 11B.46: old btnLandscapePrint element removed, replaced by the single auto-deciding PRINT INVOICE button */ }
+        const myCareFooterHTML = `<div class="me-divider"></div><div class="me-total a6f-nettotal">My Care Payable: <strong>₹${myCareSub}</strong></div>${myCareGstNoteHTML}${comboPromoLineHTML}${comboComputerGeneratedLineHTML}`; /* Sub-Phase 11B.46: wrapper ids let the A6 print pagination find and re-chunk this content; on-screen HTML is unchanged, just wrapped */ const myCareHTML = hasMyCare ? `<div class="me-section" id="meSectionMyCare"><div id="meHeaderMyCare">${myCareHeaderHTML}</div><div id="meItemsMyCare">${myCareItemsHTML}</div><div id="meFooterMyCare">${myCareFooterHTML}</div></div>` : ''; const mopedHeaderHTML = `<div class="me-header"><strong>Moped House</strong><br><span class="me-gst">GSTIN: 23AALPB2424J1Z4</span><br><span class="me-addr">Gurudwara Road, Ganj Betul | PH: 9425304314, 9425002214</span></div><div class="me-meta"><span>Bill: ${jcRef}</span><span>${dateStr} ${timeStr}</span></div><div class="me-meta">Client: ${custInfo}</div><div class="me-meta">Vehicle: ${vehInfo}</div><div class="me-divider"></div>`; const mopedItemsHTML = `${buildLineHTML(mopedLines)}`; const mopedFooterHTML = `<div class="me-divider"></div><div class="me-total a6f-nettotal">Moped Payable: <strong>₹${mopedAmt}</strong></div>${mopedGstNoteHTML}${comboPromoLineHTML}${comboComputerGeneratedLineHTML}`; const mopedHTML = `<div class="me-section" id="meSectionMoped"><div id="meHeaderMoped">${mopedHeaderHTML}</div><div id="meItemsMoped">${mopedItemsHTML}</div><div id="meFooterMoped">${mopedFooterHTML}</div></div>`; let totalMrpValue = 0; lineItemsLocalMemory.forEach(l => { const m = parseFloat(l.mrp_at_billing)||0; if (m > 0) totalMrpValue += m * (parseFloat(l.qty)||1); }); const pUsed = parseFloat(sv.points_used) || 0; const advSrv = parseFloat(sv.advance_service) || 0; const prepGrn = parseFloat(sv.prepaid_green) || 0; const prepMop = parseFloat(sv.prepaid_moped) || 0; const totalSavings = totalMrpValue > 0 ? Math.round(totalMrpValue - (parseFloat(finalNet) + advSrv + prepGrn + prepMop)) : 0; const pointsRowHTML = pUsed > 0 ? `<div class="me-sum-row" style="color:#0369a1;"><span>Points Used</span><strong>-₹${pUsed}</strong></div>` : ''; const advSrvRowHTML = advSrv > 0 ? `<div class="me-sum-row" style="color:#dc2626;"><span>Less Advance</span><strong>-₹${advSrv}</strong></div>` : ''; const prepGrnRowHTML = prepGrn > 0 ? `<div class="me-sum-row" style="color:#dc2626;"><span>Less Advance Deposit</span><strong>-₹${prepGrn}</strong></div>` : ''; const prepMopRowHTML = prepMop > 0 ? `<div class="me-sum-row" style="color:#dc2626;"><span>Less Advance Deposit Earlier</span><strong>-₹${prepMop}</strong></div>` : ''; const savingsHTML = (totalMrpValue > 0 && totalSavings > 0) ? `<div style="border-top:1px dashed #000;margin-top:5px;padding-top:4px;"><div style="display:flex;justify-content:space-between;font-weight:700;font-size:0.82rem;"><span>Total MRP Value:</span><span>₹${Math.round(totalMrpValue)}</span></div><div style="display:flex;justify-content:space-between;font-size:0.95rem;font-weight:900;color:#15803d;"><span>YOU SAVED TODAY:</span><span>₹${totalSavings}</span></div></div>` : ''; /* P3: Referral discount for summary */ const refDiscHTML = (referralDiscountActive && referralDiscountAmount > 0) ? `<div class=\"me-sum-row\" style=\"color:#15803d;\"><span>Referral Discount (${activeJobContext.referral_code})</span><strong>-₹${referralDiscountAmount}</strong></div>` : ''; const summaryHTML = `<div class="me-summary"><div class="a6f-summary-title" style="font-weight:700;font-size:0.85rem;margin-bottom:4px;">PAYMENT SUMMARY</div>${hasMyCare?`<div class="me-sum-row"><span>My Care Service Center</span><strong>₹${myCareSub}</strong></div>`:''}<div class="me-sum-row"><span>Moped House</span><strong>₹${mopedAmt}</strong></div>${refDiscHTML}${pointsRowHTML}${advSrvRowHTML}${prepGrnRowHTML}${prepMopRowHTML}<div style="border-top:1px solid #000;margin:4px 0;"></div><div class="me-sum-row a6f-summary-total" style="font-size:1rem;"><strong>TOTAL PAYABLE</strong><strong>₹${finalNet}</strong></div>${window._settleBlockHTML || ''}<div class="a6f-summary-words" style="font-size:0.75rem;margin-top:4px;">${finalNet} Only</div><div class="a6f-summary-mode" style="font-weight:700;margin-top:4px;">Mode: ${payMode}</div></div>`; /* P3: Combined logo block at top of multi-entity receipt */ const logoHTML = `<div style="text-align:center;border-bottom:1px dashed #000;padding-bottom:6px;margin-bottom:8px;"><img src="logo-main.jpg" onerror="this.style.display='none'" style="height:28px;filter:grayscale(100%);margin-right:6px;vertical-align:middle;"><img src="logo-green.png" onerror="this.style.display='none'" style="height:28px;filter:grayscale(100%);vertical-align:middle;"></div>`; const meSummaryBlockHTML = `<div id="meSummaryBlock">${summaryHTML}${savingsHTML}</div>`; document.getElementById('multiEntityReceiptTarget').innerHTML = logoHTML + myCareHTML + mopedHTML + meSummaryBlockHTML; document.getElementById('modalReceipt').style.display = 'flex'; document.getElementById('renderThermalReceiptTarget').style.display = 'none'; document.getElementById('multiEntityReceiptTarget').style.display = 'block'; /* Sub-Phase 11B.46: old btnLandscapePrint element removed, replaced by the single auto-deciding PRINT INVOICE button */ }
 
     /* ═══════════ Sub-Phase 11B.46 (5 Sep 2026, rebuilt 8 Sep 2026 as 11B.46b) ═══════════
        A6 / A5-combo auto-print. Reads the ALREADY-RENDERED receipt (single-entity
@@ -4349,6 +4482,7 @@ supabaseClient.from('jc_photos').select('id',{count:'exact',head:true}).eq('job_
         const problemLine = opts.problem ? `<div class="receipt-meta" style="margin-top:1px;">Problem: <strong>${opts.problem}</strong></div>` : '';
         return headerRow
             + `<div class="receipt-meta" style="display:flex;justify-content:space-between;"><span><strong>${opts.billNo}</strong></span><span>${opts.dateTime}</span></div>`
+            + (window._replacesLine ? `<div class="receipt-meta" style="color:#b91c1c;font-weight:700;border:1px dashed #b91c1c;padding:1px 3px;margin-top:1px;">${window._replacesLine}</div>` : '')
             + `<div class="receipt-meta" style="margin-top:1px;">Client: <strong>${opts.client}</strong></div>`
             + `<div class="receipt-meta" style="margin-top:1px;">Vehicle: <strong>${opts.vehicle}</strong></div>`
             + problemLine
